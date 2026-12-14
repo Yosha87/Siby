@@ -886,6 +886,8 @@ set helpMessage($m,[incr menuindex]) OptionsSpell
 $m add command -label OptionsTable -command setTableBaseDir
 set helpMessage($m,[incr menuindex]) OptionsTable
 if {![sc_info tb]} { $m entryconfigure 13 -state disabled }
+$m add command -label [::moderne::tr "Dossier de Siby…" "Siby folder…"] -command ::moderne::dossierSiby
+set helpMessage($m,[incr menuindex]) {}
 
 # setTableBaseDir:
 #    Prompt user to select a tablebase file; all the files in its

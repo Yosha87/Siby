@@ -583,6 +583,7 @@ proc ::moderne::docks::prelancer {description} {
       fconfigure $c -buffering line -blocking 0
       catch {puts $c uci}
       catch {::moderne::toby::prechargerLeela $n [list puts $c]}
+      catch {::moderne::toby::prechargerToby2 $n [list puts $c]}
       set ::moderne::docks::prelance($n) $c
     }
     catch {cd $avant}
@@ -646,6 +647,7 @@ proc ::moderne::docks::prechargerToby {} {
     fconfigure $c -buffering line -blocking 0
     catch {puts $c uci}
     catch {::moderne::toby::prechargerLeela $n [list puts $c]}
+    catch {::moderne::toby::prechargerToby2 $n [list puts $c]}
     set ::moderne::docks::prelance($n) $c
     set ::moderne::docks::garde($n) 1
     catch {::moderne::journal "Toby preloaded (engine $n)"}

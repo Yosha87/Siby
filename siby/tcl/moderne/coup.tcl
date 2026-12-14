@@ -114,11 +114,16 @@ proc ::moderne::coup::ctrl {etat} {
 
 ### Ctrl + click on a square: with a piece already picked up, it is a move
 ### "with Ctrl" (variation dialog); otherwise, SCID's arrow
+### Ctrl pressed before the piece is picked up (Yosha 2026-12-01: the piece
+### could not be lifted, only after it): a piece of the side to move is
+### picked up as usual, the move played with Ctrl
 proc ::moderne::coup::ctrlClic {case} {
   if {$::selectedSq != -1} {
     set ::moderne::coup::avecCtrl 1
     pressSquare $case 0
     set ::moderne::coup::avecCtrl 0
+  } elseif {[string index [::board::piece .main.board $case] 0] eq [string index [sc_pos side] 0]} {
+    pressSquare $case 0
   } else {
     drawArrow $case $::commenteditor::State(markColor)
   }

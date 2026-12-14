@@ -35,14 +35,25 @@ proc ::moderne::bilan::groupeNotation {} {
     set nb [lindex $p 0]
     if {$nb ne {} && [winfo exists $nb]} { return [list $nb 1] }
   }
+  # (the notation in no group at all: the group it goes back to, the game
+  # list's; the review went to its last group otherwise, the Tablebase's,
+  # Yosha 2026-11-30)
+  set nb {}
+  catch {set nb [::moderne::direct::maisonLab .fdockpgnWin]}
+  if {$nb ne {} && [winfo exists $nb]} { return [list $nb 0] }
   return {}
 }
 
 proc ::moderne::bilan::placerOnglet {} {
   set d .fdockbilanWin
   if {![winfo exists $d]} { return }
+  # (the notation in no group: put back in one first)
+  if {[::docking::find_tbn .fdockpgnWin] eq {}} { catch ::moderne::prepa::reloger }
   set g [groupeNotation]
-  if {$g eq {}} { return }
+  if {$g eq {}} {
+    catch {::moderne::journal "Review: no group for the notation, the review's tab left in {[::docking::find_tbn $d]}"}
+    return
+  }
   lassign $g nb prete
   set src [::docking::find_tbn $d]
   if {$src ne $nb} {
@@ -89,6 +100,9 @@ proc ::moderne::bilan::lancer {} {
     ::setTitle $w [T "Bilan" "Review"]
     catch {::createToplevelFinalize $w}
     catch placerOnglet
+    # (where it is, in siby.log: a review placed wrong left no line, Yosha
+    # 2026-11-25 and 2026-11-30)
+    catch {::moderne::journal "Review: tab in {[::docking::find_tbn .fdockbilanWin]}, notation in {[::docking::find_tbn .fdockpgnWin]}, lent {[set ::moderne::prepa::pretNotation]}, page $::moderne::disposition::pageLab"}
   } else {
     toplevel $w
     wm title $w [T "Bilan de la partie" "Game review"]
@@ -139,8 +153,14 @@ proc ::moderne::bilan::lancer {} {
   ttk::label $f.nivN -text … -font font_Bold
   grid $f.lniv $f.nivB $f.nivN -sticky w -padx {0 18} -pady 2
   catch {::utils::tooltip::Set $f.lniv [T \
-      "L'Elo qui explique le mieux les coups joués, d'après Toby, sur tous les coups de la partie ; sur l'échiquier, en partant du classement de la partie, dont les coups peuvent l'éloigner beaucoup" \
-      "The rating that best explains the moves played, according to Toby, over all the moves of the game; over the board, starting from the game's rating, which the moves can move it far from"]}
+      "D'après les coups et les Elo des deux joueur·ses (sans Elo : les coups seuls)" \
+      "From the moves and both players' ratings (no rating: the moves alone)"]}
+  # (one line, Yosha 2026-12-04: with the ratings their number, else the
+  # moves only; the other number on hover. The "moves only" labels are kept,
+  # not shown)
+  ttk::label $f.lmov -text [T "Coups seuls" "Moves only"]
+  ttk::label $f.movB -text … -font font_Bold
+  ttk::label $f.movN -text … -font font_Bold
   # accuracy of each side, as on Lichess (from the expected score lost)
   ttk::label $f.lprec -text [T "Précision" "Accuracy"]
   ttk::label $f.precB -text … -font font_Bold
@@ -196,7 +216,15 @@ proc ::moderne::bilan::lancer {} {
   # header): shown at once, nothing computed
   variable instantane 0
   variable cleVue [clePartie]
-  if {[instantane]} { return }
+  if {[instantane]} {
+    # (the review saved in the game, shown as it is: it can be computed
+    # again; Yosha 2026-11-26, a game pasted with its review: no way to
+    # review it again)
+    ttk::button $f.refaire -text [T "Refaire le bilan" "Review again"] -command ::moderne::bilan::refaire
+    grid $f.refaire -in $f.prog -row 20 -column 0 -columnspan 2 -sticky w -pady {10 0}
+    raise $f.refaire
+    return
+  }
   # (a broadcast game: no longer followed, so that it does not change
   # under the review)
   catch {set ::moderne::direct::suivie {}}
@@ -207,6 +235,10 @@ proc ::moderne::bilan::lancer {} {
   catch {::moderne::toby::libererCarte}
   bind $w <Destroy> {if {"%W" eq ".bilanWin"} { ::moderne::bilan::ferme }}
   set cle {}
+  # (the game reviewed: the review is written into it, never into another
+  # game shown meanwhile, Yosha 2026-12-13)
+  variable clePartieBilan [clePartie]
+  variable aEnregistrer 0
   # (the review's times, for review.log: start, end of each part)
   variable chrono [dict create debut [clock milliseconds]]
   variable niveauFait 0
@@ -227,6 +259,7 @@ proc ::moderne::bilan::lancer {} {
   # stayed "unavailable" until Siby restarted, and the level of play then
   # waited "after the annotation" for ever, Yosha 2026-11-04)
   set ::moderne::niveau::sansReponse 0
+  set ::moderne::niveau::refus {}
   variable unToby [::moderne::niveau::disponible]
   variable attenteToby 0
   if {$unToby} {
@@ -239,6 +272,10 @@ proc ::moderne::bilan::lancer {} {
     # then; the level started before the annotation: its key is needed
     # when the first evaluations come)
     set ::moderne::oracle::fournisseur ::moderne::bilan::probasToby
+    # (the level waits for the annotation's start: a Toby already loaded
+    # took the first move at once, before the annotation had its positions,
+    # and sent it without the review's values; 2026-12-04)
+    variable annotLancee 0
     niveauLancer
     array unset ::moderne::oracle::maiaJoue
     array unset ::moderne::oracle::maiaTous
@@ -246,6 +283,8 @@ proc ::moderne::bilan::lancer {} {
     set ::moderne::oracle::form(toby) 0
     ::moderne::oracle::lancer
     set ::moderne::oracle::form(toby) $avant
+    set annotLancee 1
+    after idle ::moderne::niveau::suivant
   } else {
     ::moderne::oracle::lancer
   }
@@ -264,6 +303,16 @@ proc ::moderne::bilan::clePartie {} {
 proc ::moderne::bilan::partieChangee {} {
   variable w
   variable cleVue
+  # (back on the game whose annotation finished meanwhile: written now)
+  catch ::moderne::oracle::partieRevenue
+  # (back on the game whose review finished meanwhile: written now, the
+  # same moves as the review's positions)
+  variable aEnregistrer
+  variable clePartieBilan
+  if {[info exists aEnregistrer] && $aEnregistrer && [info exists clePartieBilan] && [clePartie] eq $clePartieBilan} {
+    set aEnregistrer 0
+    if {[llength [coupsUci]] + 1 == [llength $::moderne::oracle::positions]} { catch enregistrer }
+  }
   if {![winfo exists $w] || ![info exists cleVue]} { return }
   set k [clePartie]
   if {$k eq $cleVue} { return }
@@ -345,7 +394,14 @@ proc ::moderne::bilan::finSiTout {} {
   if {$annotFinie && $niveauFait} {
     catch journalToby
     catch journalBilan
-    catch enregistrer
+    # (another game shown meanwhile: the review waits for its own game)
+    variable clePartieBilan
+    if {![info exists clePartieBilan] || [clePartie] eq $clePartieBilan} {
+      catch enregistrer
+    } else {
+      variable aEnregistrer 1
+      catch {::moderne::journal "Review: finished while another game is shown, written when the reviewed game is back"}
+    }
     catch masquerProgression
     fin
   }
@@ -401,8 +457,13 @@ proc ::moderne::bilan::arreter {} {
 ################################################################################
 
 ### Main line in UCI (the game's identity for the cache)
+### All the moves of the game, whatever the position shown (moves coord
+### stops at the position shown: at the start every game had the same,
+### empty, key and got the review of another one, Yosha 2026-11-26: a game
+### replaced by Sindarov - Gukesh reviewed the day before)
 proc ::moderne::bilan::coupsUci {} {
   sc_game push copy
+  sc_move end
   set l [sc_game moves coord]
   sc_game pop
   return $l
@@ -425,7 +486,7 @@ proc ::moderne::bilan::baseLive {} {
 proc ::moderne::bilan::autresEnTetes {} {
   set l {}
   foreach {t v} [sc_game tags get Extra] {
-    if {$t ni {WhiteLevel BlackLevel WhiteLevelSource BlackLevelSource Annotator LevelMethod}} { lappend l "$t \"$v\"" }
+    if {![regexp {^(White|Black)Level} $t] && $t ni {Annotator LevelMethod}} { lappend l "$t \"$v\"" }
   }
   return $l
 }
@@ -465,6 +526,17 @@ proc ::moderne::bilan::enregistrer {} {
   set tags [autresEnTetes]
   foreach {c t} {B WhiteLevel N BlackLevel} {
     set e {}
+    # (the performance rating: both numbers and their uncertainty)
+    if {$cle ne {} && [::moderne::niveau::avecPerf $cle]} {
+      set p [::moderne::niveau::perf $cle $c]
+      if {$p ne {}} {
+        if {[dict exists $p rated]} {
+          lappend tags "$t \"[expr {round([dict get $p rated])}]\"" "${t}Sd \"[expr {round([dict get $p sd_rated])}]\""
+        }
+        lappend tags "${t}Moves \"[expr {round([dict get $p moves])}]\"" "${t}MovesLo \"[dict get $p lo]\"" "${t}MovesHi \"[dict get $p hi]\""
+      }
+      continue
+    }
     if {$cle ne {}} { set e [::moderne::niveau::estimation $cle $c] }
     if {$e ne {} && [lindex $e 2] > 0} {
       lappend tags "$t \"[lindex $e 0]\""
@@ -472,7 +544,7 @@ proc ::moderne::bilan::enregistrer {} {
       if {[lindex $e 3] eq "a"} { lappend tags "${t}Source \"moves\"" }
     }
   }
-  set m [lindex $::engines(list) [::moderne::oracle::moteurDefaut] 0]
+  set m [::moderne::oracle::nomMoteur]
   lappend tags "Annotator \"Siby ([string trim "$m, Toby" ", "])\""
   # (the method of the levels: a review made with an earlier one is made
   # again, see instantane)
@@ -481,7 +553,7 @@ proc ::moderne::bilan::enregistrer {} {
   sc_game setaltered 1
   updateBoard -pgn
   # a broadcast game: kept on this computer for the same moves
-  if {[baseLive]} {
+  if {[baseLive] && [llength [coupsUci]]} {
     set coups [coupsUci]
     set f [fichierCache $coups]
     file mkdir [file dirname $f]
@@ -496,6 +568,8 @@ proc ::moderne::bilan::enregistrer {} {
 proc ::moderne::bilan::depuisCache {} {
   if {![baseLive]} { return }
   set coups [coupsUci]
+  # (no moves: nothing to recognise the game by)
+  if {![llength $coups]} { return }
   set f [fichierCache $coups]
   if {![file exists $f]} { return }
   set h [open $f r]
@@ -512,12 +586,22 @@ proc ::moderne::bilan::depuisCache {} {
 ### another one (or none, before 2026-11-12) is made again, its levels
 ### having been computed differently (Yosha 2026-11-12: the rating as the
 ### starting point in over-the-board classical, the recomputed calibration)
-set ::moderne::bilan::methodeNiveau 2026-11-19
+### (2026-12-04: the performance rating, "Level of play" and "Moves only")
+set ::moderne::bilan::methodeNiveau 2026-12-04
 
 ### The review saved in the game, shown without computing: 1 if done
+### The review computed again, the one saved in the game set aside
+proc ::moderne::bilan::refaire {} {
+  variable forcer 1
+  catch lancer
+  set forcer 0
+}
+
 proc ::moderne::bilan::instantane {} {
   variable w
   variable instantane
+  variable forcer
+  if {[info exists forcer] && $forcer} { return 0 }
   set methode {}
   foreach {x y} [sc_game tags get Extra] { if {$x eq "LevelMethod"} { set methode $y } }
   if {$methode ne $::moderne::bilan::methodeNiveau} { return 0 }
@@ -566,14 +650,24 @@ proc ::moderne::bilan::instantane {} {
   catch courbe
   set niv {}
   foreach {c t} {B WhiteLevel N BlackLevel} {
-    set v {} ; set src {}
-    foreach {x y} [sc_game tags get Extra] {
-      if {$x eq $t} { set v $y }
-      if {$x eq "${t}Source" && $y eq "moves"} { set src a }
+    array unset tg
+    array set tg {}
+    foreach {x y} [sc_game tags get Extra] { if {[string match $t* $x]} { set tg([string range $x [string length $t] end]) $y } }
+    foreach k {{} Sd Moves MovesLo MovesHi} { if {![info exists tg($k)] || ![string is integer -strict $tg($k)]} { set tg($k) {} } }
+    set txt [expr {$tg() ne {} ? "≈ $tg()" : "–"}]
+    set m [expr {$tg(Moves) ne {} ? "≈ $tg(Moves)" : "–"}]
+    $f.mov$c configure -text $m
+    set ic [expr {$tg(MovesLo) ne {} ? [T "$tg(MovesLo) à $tg(MovesHi)" "$tg(MovesLo) to $tg(MovesHi)"] : {}}]
+    catch {::utils::tooltip::Set $f.mov$c $ic}
+    # (one line: with the ratings, else the moves only)
+    if {$tg() ne {}} {
+      $f.niv$c configure -text $txt
+      catch {::utils::tooltip::Set $f.niv$c "≈ $tg() ± $tg(Sd)\n[T "Coups seuls" "Moves only"] $m"}
+    } else {
+      $f.niv$c configure -text $m
+      catch {::utils::tooltip::Set $f.niv$c [expr {$ic ne {} ? "[T "Coups seuls : " "Moves only: "]$ic" : {}}]}
     }
-    set txt [expr {[string is integer -strict $v] ? [::moderne::niveau::affiche $v 1 $src] : "–"}]
-    $f.niv$c configure -text $txt
-    lappend niv $txt
+    lappend niv [expr {$tg() ne {} ? $txt : $m}]
   }
   $f.pa configure -value 100
   $f.tpa configure -text [T "terminée" "done"]
@@ -731,6 +825,12 @@ proc ::moderne::bilan::niveauLancer {} {
   if {$prete ne {}} {
     set cle $prete
     set ::moderne::niveau::rappels($cle) ::moderne::bilan::maj
+    # (the game's ratings and place, as a review of the same game without
+    # preparation; the moves computed during the game without the review's
+    # values asked again with them: the recipe of the performance rating)
+    set eloB [sc_game tags get WhiteElo] ; set eloN [sc_game tags get BlackElo]
+    catch {::moderne::niveau::elosPartie $cle $eloB $eloN [::moderne::niveau::lieuPartie]}
+    catch {::moderne::niveau::completerValeurs $cle}
   } else {
     # (one key per game and settings: the same game reviewed again after
     # more moves, e.g. a broadcast game, keeps the moves already counted and
@@ -748,6 +848,17 @@ proc ::moderne::bilan::niveauLancer {} {
     if {![string is integer -strict $eloN]} { set eloN 0 }
     ::moderne::niveau::suivre $cle $eloB $eloN FIDE $cad ::moderne::bilan::maj $options
   }
+  # (the performance rating's starting point: a player without a rating in
+  # the header takes Siby's estimated one, "e 2590", Yosha 2026-12-04)
+  set est {}
+  foreach t {WhiteElo BlackElo} couleur {white black} {
+    set e {}
+    if {![string is integer -strict [sc_game tags get $t]] || [sc_game tags get $t] <= 0} {
+      catch {set e [lindex [::moderne::gaby::eloEstime courante 0 $couleur] 1]}
+    }
+    lappend est [expr {[string is integer -strict $e] ? $e : 0}]
+  }
+  catch {::moderne::niveau::elosEstimes $cle {*}$est}
   ::moderne::niveau::coupsPartie $cle
   maj
 }
@@ -920,6 +1031,11 @@ proc ::moderne::bilan::suivre {} {
     niveauLancer
     maj
     finSiTout
+    return
+  }
+  # (the annotation waits for its game: nothing read from the game shown)
+  if {$e eq "attente"} {
+    set apres [after 500 ::moderne::bilan::suivre]
     return
   }
   catch recolterMaia
@@ -1224,6 +1340,42 @@ proc ::moderne::bilan::maj {} {
   niveauMaj
 }
 
+### The two lines of the performance rating (niveauMaj): "Level of play"
+### from the shared starting point, "Moves only"; the uncertainty on hover;
+### nothing under the minimum of moves (Yosha 2026-12-04)
+proc ::moderne::bilan::niveauPerf {fini} {
+  variable w
+  variable cle
+  set f $w.f
+  set coul [expr {$fini ? [::moderne::c texte] : [::moderne::c texteDoux]}]
+  foreach c {B N} {
+    set p [::moderne::niveau::perf $cle $c]
+    if {$p eq {}} {
+      foreach x {niv mov} {
+        $f.$x$c configure -text [expr {$fini ? "–" : "…"}] -foreground $coul
+        catch {::utils::tooltip::Set $f.$x$c [expr {$fini ? [T "Moins de 10 coups" "Fewer than 10 moves"] : {}}]}
+      }
+      continue
+    }
+    set m "≈ [expr {round([dict get $p moves])}]"
+    $f.mov$c configure -text $m -foreground $coul
+    catch {::utils::tooltip::Set $f.mov$c [::moderne::niveau::intervallePerf $p]}
+    # (one line: with the ratings, else the moves only, Yosha 2026-12-04)
+    if {[dict exists $p rated]} {
+      set v [expr {round([dict get $p rated])}]
+      $f.niv$c configure -text "≈ $v" -foreground $coul
+      catch {::utils::tooltip::Set $f.niv$c "≈ $v ± [expr {round([dict get $p sd_rated])}]\n[T "Coups seuls" "Moves only"] $m"}
+    } else {
+      $f.niv$c configure -text $m -foreground $coul
+      catch {::utils::tooltip::Set $f.niv$c "[T "Coups seuls : " "Moves only: "][::moderne::niveau::intervallePerf $p]"}
+    }
+  }
+  # (a broadcast game: the same numbers by the players' names, not the
+  # estimate made while it was followed, Yosha 2026-12-04: "1400–" by the
+  # name, 1299 in the review)
+  catch {::moderne::direct::niveauBandes $cle}
+}
+
 ### Level of play of each side, and its progress (in plies)
 proc ::moderne::bilan::niveauMaj {} {
   variable w
@@ -1237,7 +1389,7 @@ proc ::moderne::bilan::niveauMaj {} {
   }
   if {$cle eq {}} {
     # (no Toby: said in $f.raison)
-    foreach c {B N} { $f.niv$c configure -text – }
+    foreach c {B N} { $f.niv$c configure -text – ; $f.mov$c configure -text – }
     $f.pn configure -value 0
     $f.tpn configure -text [T "indisponible" "unavailable"]
     return
@@ -1247,8 +1399,12 @@ proc ::moderne::bilan::niveauMaj {} {
   if {![::moderne::niveau::disponible]} {
     # (Toby stopped answering)
     set fini 1
-    $f.raison configure -text [T "Toby n'a pas répondu : niveau de jeu indisponible (Toby trop ancien ?)." \
-        "Toby did not answer: no level of play (Toby too old?)."]
+    if {$::moderne::niveau::refus ne {}} {
+      $f.raison configure -text $::moderne::niveau::refus
+    } else {
+      $f.raison configure -text [T "Toby n'a pas répondu : niveau de jeu indisponible (Toby trop ancien ?)." \
+          "Toby did not answer: no level of play (Toby too old?)."]
+    }
   }
   $f.pn configure -value [expr {$tot > 0 ? 100.0 * $fait / $tot : 100}]
   # (nothing back yet: Toby is loading its networks, which takes a while,
@@ -1260,66 +1416,71 @@ proc ::moderne::bilan::niveauMaj {} {
   } else {
     $f.tpn configure -text [T "$fait / $tot demi-coups" "$fait / $tot plies"]
   }
-  set minCoups $::moderne::niveau::minCoups
-  foreach c {B N} {
-    set e [::moderne::niveau::estimation $cle $c]
-    if {$e eq {} || [lindex $e 2] < 1} {
-      $f.niv$c configure -text [expr {$fini ? "–" : "…"}]
-      if {$fini} {
-        catch {::utils::tooltip::Set $f.niv$c [T "Partie trop courte : le niveau demande au moins 10 coups de chaque camp" \
-            "Game too short: the level needs at least 10 moves by each side"]}
+  if {[::moderne::niveau::avecPerf $cle]} {
+    niveauPerf $fini
+  } else {
+    foreach c {B N} { $f.mov$c configure -text – }
+    set minCoups $::moderne::niveau::minCoups
+    foreach c {B N} {
+      set e [::moderne::niveau::estimation $cle $c]
+      if {$e eq {} || [lindex $e 2] < 1} {
+        $f.niv$c configure -text [expr {$fini ? "–" : "…"}]
+        if {$fini} {
+          catch {::utils::tooltip::Set $f.niv$c [T "Partie trop courte : le niveau demande au moins 10 coups de chaque camp" \
+              "Game too short: the level needs at least 10 moves by each side"]}
+        }
+        continue
       }
-      continue
-    }
-    lassign $e moy sd n source
-    # (few moves or a wide spread: shown as rough; while computing, the
-    # estimate so far, in grey)
-    # (spread of the posterior itself, before the level correction)
-    # (always "≈": the level is an estimate, within about 250 points; the
-    # saved review shows it so too, Yosha's battery 2026-11-02)
-    set approx 1
-    $f.niv$c configure -text [::moderne::niveau::affiche $moy $approx $source] \
-        -foreground [expr {$fini ? [::moderne::c texte] : [::moderne::c texteDoux]}]
-    # (from the moves alone, at the ends: no number, Yosha 2026-11-22)
-    set pa $::moderne::niveau::plafondA
-    set ba $::moderne::niveau::plancherA
-    if {$source eq "a" && $moy >= $pa} {
+      lassign $e moy sd n source
+      # (few moves or a wide spread: shown as rough; while computing, the
+      # estimate so far, in grey)
+      # (spread of the posterior itself, before the level correction)
+      # (always "≈": the level is an estimate, within about 250 points; the
+      # saved review shows it so too, Yosha's battery 2026-11-02)
+      set approx 1
+      $f.niv$c configure -text [::moderne::niveau::affiche $moy $approx $source] \
+          -foreground [expr {$fini ? [::moderne::c texte] : [::moderne::c texteDoux]}]
+      # (from the moves alone, at the ends: no number, Yosha 2026-11-22)
+      set pa $::moderne::niveau::plafondA
+      set ba $::moderne::niveau::plancherA
+      if {$source eq "a" && $moy >= $pa} {
+        catch {::utils::tooltip::Set $f.niv$c "[T \
+            "$pa+ • $n coups mesurés • Une partie ne permet pas de distinguer les niveaux plus hauts." \
+            "$pa+ • $n moves measured • One game cannot tell upper levels apart."][::moderne::niveau::noteEpoque]"}
+        continue
+      }
+      if {$source eq "a" && $moy < $ba} {
+        catch {::utils::tooltip::Set $f.niv$c "[T \
+            "Moins de $ba • $n coups mesurés • Une partie ne permet pas de distinguer les niveaux plus bas." \
+            "Under $ba • $n moves measured • One game cannot tell lower levels apart."][::moderne::niveau::noteEpoque]"}
+        continue
+      }
+      set pl $::moderne::niveau::plafond
+      set pb $::moderne::niveau::plancher
+      if {$moy < $pb} {
+        catch {::utils::tooltip::Set $f.niv$c "[T \
+            "Sous $pb, le plancher du classement FIDE • $n coups mesurés • pas de nombre plus précis en dessous" \
+            "Below $pb, the FIDE rating floor • $n moves measured • no finer number below it"][::moderne::niveau::noteEpoque]"}
+        continue
+      }
+      if {$moy > $pl} {
+        catch {::utils::tooltip::Set $f.niv$c "[T \
+            "Au-dessus de $pl • $n coups mesurés • Toby ne distingue pas les niveaux au-delà de $pl (les parties humaines s'arrêtent là)" \
+            "Above $pl • $n moves measured • Toby cannot tell levels apart beyond $pl (human games stop there)"][::moderne::niveau::noteEpoque]"}
+        continue
+      }
+      # (over-the-board classical with the player's rating: said so, Toby
+      # session's wording, 2026-11-12; no margin, Yosha 2026-11-22)
+      if {[::moderne::niveau::avecElo $cle $c]} {
+        catch {::utils::tooltip::Set $f.niv$c "[T \
+            "$moy • $n coups mesurés • part du classement de la partie (parties sur l'échiquier seulement) ; les coups peuvent l'en éloigner beaucoup" \
+            "$moy • $n moves measured • uses the player's rating as a starting point (over-the-board games only); the moves can move the estimate far from it"][::moderne::niveau::noteEpoque]"}
+        continue
+      }
       catch {::utils::tooltip::Set $f.niv$c "[T \
-          "$pa+ • $n coups mesurés • Une partie ne permet pas de distinguer les niveaux plus hauts." \
-          "$pa+ • $n moves measured • One game cannot tell upper levels apart."][::moderne::niveau::noteEpoque]"}
-      continue
+          "$moy • $n coups mesurés • d'après Toby, pas l'Elo de la partie" \
+          "$moy • $n moves measured • from Toby, not the game's ratings"][::moderne::niveau::noteEpoque]"}
     }
-    if {$source eq "a" && $moy < $ba} {
-      catch {::utils::tooltip::Set $f.niv$c "[T \
-          "Moins de $ba • $n coups mesurés • Une partie ne permet pas de distinguer les niveaux plus bas." \
-          "Under $ba • $n moves measured • One game cannot tell lower levels apart."][::moderne::niveau::noteEpoque]"}
-      continue
-    }
-    set pl $::moderne::niveau::plafond
-    set pb $::moderne::niveau::plancher
-    if {$moy < $pb} {
-      catch {::utils::tooltip::Set $f.niv$c "[T \
-          "Sous $pb, le plancher du classement FIDE • $n coups mesurés • pas de nombre plus précis en dessous" \
-          "Below $pb, the FIDE rating floor • $n moves measured • no finer number below it"][::moderne::niveau::noteEpoque]"}
-      continue
-    }
-    if {$moy > $pl} {
-      catch {::utils::tooltip::Set $f.niv$c "[T \
-          "Au-dessus de $pl • $n coups mesurés • Toby ne distingue pas les niveaux au-delà de $pl (les parties humaines s'arrêtent là)" \
-          "Above $pl • $n moves measured • Toby cannot tell levels apart beyond $pl (human games stop there)"][::moderne::niveau::noteEpoque]"}
-      continue
-    }
-    # (over-the-board classical with the player's rating: said so, Toby
-    # session's wording, 2026-11-12; no margin, Yosha 2026-11-22)
-    if {[::moderne::niveau::avecElo $cle $c]} {
-      catch {::utils::tooltip::Set $f.niv$c "[T \
-          "$moy • $n coups mesurés • part du classement de la partie (parties sur l'échiquier seulement) ; les coups peuvent l'en éloigner beaucoup" \
-          "$moy • $n moves measured • uses the player's rating as a starting point (over-the-board games only); the moves can move the estimate far from it"][::moderne::niveau::noteEpoque]"}
-      continue
-    }
-    catch {::utils::tooltip::Set $f.niv$c "[T \
-        "$moy • $n coups mesurés • d'après Toby, pas l'Elo de la partie" \
-        "$moy • $n moves measured • from Toby, not the game's ratings"][::moderne::niveau::noteEpoque]"}
   }
   # (a broadcast game: the levels by the players' names follow the review's,
   # since the game is no longer followed live)

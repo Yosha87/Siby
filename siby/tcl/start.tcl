@@ -17,7 +17,7 @@ set scidVersionDate {May 20, 2026}
 # Siby's own version, the one shown to users (beta until the 1.0
 # release); scidVersion above is the internal version of the database
 # engine (checked against sc_info version), never shown
-set sibyVersion "1.0 beta 9.2"
+set sibyVersion "1.0 beta 9.3"
 # (when Siby started: the start's times in siby.log)
 set ::sibyT0 [clock milliseconds]
 ### The start's steps and its slow calls, written to siby.log when the
@@ -25,7 +25,35 @@ set ::sibyT0 [clock milliseconds]
 set ::sibyChrono {}
 proc ::sibyChrono {quoi} {
   if {[info exists ::sibyChronoFini]} { return }
-  lappend ::sibyChrono "$quoi [format %.1f [expr {([clock milliseconds] - $::sibyT0) / 1000.0}]]"
+  set e "$quoi [format %.1f [expr {([clock milliseconds] - $::sibyT0) / 1000.0}]]"
+  lappend ::sibyChrono $e
+  ::sibyChronoEcrire $e
+}
+### Each step also written at once to demarrage.log (Siby's folder), the
+### previous start's kept in demarrage-precedent.log: a start that never
+### shows its window leaves its last step there (siby.log only gets the
+### steps once the window is shown; Yosha 2026-11-30: a start after
+### Windows shut Siby down stayed on "Importing PGN file", nothing in
+### siby.log)
+proc ::sibyChronoEcrire {texte} {
+  if {[info exists ::sibyChronoFini]} { return }
+  append ::sibyChronoAttente "[clock format [clock seconds] -format {%Y-%m-%d %H:%M:%S}] $texte\n"
+  if {![info exists ::scidUserDir] || ![file isdirectory $::scidUserDir]} { return }
+  set f [file join $::scidUserDir demarrage.log]
+  if {![info exists ::sibyChronoFichier]} {
+    set ::sibyChronoFichier $f
+    catch {file rename -force $f [file join $::scidUserDir demarrage-precedent.log]}
+  }
+  set t $::sibyChronoAttente
+  set ::sibyChronoAttente {}
+  # (a thread writes it: opening a file froze the window on Windows)
+  if {[llength [info commands sc_ecrire_fond]] && ![catch {sc_ecrire_fond ajout $f $t 200000}]} { return }
+  catch {
+    set c [open $f a]
+    fconfigure $c -encoding utf-8
+    puts -nonewline $c $t
+    close $c
+  }
 }
 proc ::sibyChronoSuivre {cmds} {
   foreach c $cmds {
@@ -35,7 +63,11 @@ proc ::sibyChronoSuivre {cmds} {
     lappend ::sibyChronoSuivis $c
   }
 }
-proc ::sibyChronoEntree {c args} { lappend ::sibyChronoPile($c) [clock milliseconds] }
+proc ::sibyChronoEntree {c args} {
+  lappend ::sibyChronoPile($c) [clock milliseconds]
+  # (in demarrage.log only: a call that never ends is seen there)
+  catch {::sibyChronoEcrire "> [string trimleft $c :] [format %.1f [expr {([clock milliseconds] - $::sibyT0) / 1000.0}]]"}
+}
 proc ::sibyChronoSortie {c args} {
   if {![info exists ::sibyChronoPile($c)] || ![llength $::sibyChronoPile($c)]} { return }
   set t0 [lindex $::sibyChronoPile($c) end]
@@ -53,6 +85,9 @@ proc ::sibyChronoFin {} {
     }
   }
   catch {::moderne::journal "Siby: start steps (s after the start): [join $::sibyChrono {, }]"}
+  unset ::sibyChronoFini
+  catch {::sibyChronoEcrire "window shown, start over"}
+  set ::sibyChronoFini 1
 }
 
 package require Tcl 8.5
@@ -200,6 +235,23 @@ set unixOS	[expr {$tcl_platform(platform) == "unix"}]
 # to the Siby already open, which comes to the front, and stops there (DDE,
 # Tk's own mechanism on Windows; 2026-11-01). SIBY_INSTANCES_MULTIPLES=1
 # (tests) lets several run.
+# (restarted by Siby itself, e.g. after "Siby folder…": the Siby that is
+# quitting is waited for, 30 s at most, so that its files are closed and its
+# single-instance name gone)
+if {[info exists env(SIBY_ATTENDRE_PID)]} {
+  set ::sibyAttendu $env(SIBY_ATTENDRE_PID)
+  unset env(SIBY_ATTENDRE_PID)
+  if {[string is integer -strict $::sibyAttendu] && $::sibyAttendu != [pid]} {
+    set ::sibyAttenteFin [expr {[clock milliseconds] + 30000}]
+    while {[clock milliseconds] < $::sibyAttenteFin} {
+      if {$windowsOS} {
+        if {[catch {exec tasklist /NH /FI "PID eq $::sibyAttendu"} r] || ![regexp "\\s$::sibyAttendu\\s" $r]} { break }
+      } elseif {![file exists /proc/$::sibyAttendu]} { break }
+      after 250
+    }
+    unset -nocomplain r ::sibyAttenteFin
+  }
+}
 set ::sibyRecus {}
 if {$windowsOS && ![info exists env(SIBY_INSTANCES_MULTIPLES)] && ![catch {package require dde}]} {
   set fichiersArg {}
@@ -216,6 +268,7 @@ if {$windowsOS && ![info exists env(SIBY_INSTANCES_MULTIPLES)] && ![catch {packa
   catch {dde servername Siby}
   unset fichiersArg
 }
+catch {::sibyChrono instance}
 
 # debugging a procedure (can affect performance/toolbar)
 if {0} {
@@ -502,10 +555,44 @@ if {$scidExecutable == {}} {
 ### settings) in Documents/Siby, which a new version of Siby does not
 ### replace; they were in the program's folder on Windows (2026-10-31).
 ### SIBY_DOCUMENTS gives another folder (tests).
-proc ::sibyDossierDocuments {} {
-  if {[info exists ::env(SIBY_DOCUMENTS)] && $::env(SIBY_DOCUMENTS) ne {}} {
-    return [file normalize $::env(SIBY_DOCUMENTS)]
+### The file keeping the folder chosen for Siby's files (Options, "Siby
+### folder…", 2026-12-09): outside that folder, read before anything else.
+### Line 1: the folder; line 2, once: "from <old folder>", the move to make
+### at the next start
+proc ::sibyFichierDossier {} {
+  if {$::windowsOS && [info exists ::env(APPDATA)] && $::env(APPDATA) ne {}} {
+    return [file join $::env(APPDATA) Siby folder.txt]
   }
+  return [file join ~ .scidvspc siby_folder.txt]
+}
+
+### {folder old}: the chosen folder ({} for the default) and the folder to
+### move from ({} for none)
+proc ::sibyLireDossier {} {
+  set d {} ; set ancien {}
+  catch {
+    set c [open [::sibyFichierDossier] r]
+    fconfigure $c -encoding utf-8
+    set lignes [split [read $c] \n]
+    close $c
+    set d [string trim [lindex $lignes 0]]
+    regexp {^from (.+)$} [string trim [lindex $lignes 1]] -> ancien
+  }
+  return [list $d $ancien]
+}
+
+proc ::sibyEcrireDossier {d {ancien {}}} {
+  set f [::sibyFichierDossier]
+  file mkdir [file dirname $f]
+  set c [open $f w]
+  fconfigure $c -encoding utf-8
+  puts $c $d
+  if {$ancien ne {}} { puts $c "from $ancien" }
+  close $c
+}
+
+### The default folder of Siby's files (Documents\Siby)
+proc ::sibyDossierParDefaut {} {
   set docs {}
   if {$::windowsOS} {
     catch {
@@ -521,6 +608,15 @@ proc ::sibyDossierDocuments {} {
   }
   if {$docs eq {}} { set docs ~ }
   return [file normalize [file join $docs Siby]]
+}
+
+proc ::sibyDossierDocuments {} {
+  if {[info exists ::env(SIBY_DOCUMENTS)] && $::env(SIBY_DOCUMENTS) ne {}} {
+    return [file normalize $::env(SIBY_DOCUMENTS)]
+  }
+  lassign [::sibyLireDossier] d
+  if {$d ne {}} { return [file normalize $d] }
+  return [::sibyDossierParDefaut]
 }
 
 ### Moves the items of folder ancien matching motifs into nouveau, once (an
@@ -566,7 +662,132 @@ proc ::sibyDemenager {ancien nouveau motifs dossierConfig} {
   }
 }
 
+### Siby's files moved from folder ancien to nouveau (Options, "Siby
+### folder…", made at the start after it, before any file is open): each
+### item renamed, or, on another disk, copied (a progress window) then
+### removed; the paths in the settings files of dossierConfig changed. On
+### an error, nothing is lost: the copies are removed and Siby stays in
+### ancien. Returns the folder Siby uses.
+proc ::sibyDeplacerDossier {ancien nouveau dossierConfig} {
+  set ancien [file normalize $ancien]
+  set nouveau [file normalize $nouveau]
+  if {$ancien eq $nouveau || ![file isdirectory $ancien]} {
+    catch {::sibyEcrireDossier $nouveau}
+    return $nouveau
+  }
+  set items {}
+  foreach x [glob -nocomplain -directory $ancien * .*] {
+    if {[file tail $x] in {. ..}} { continue }
+    lappend items $x
+  }
+  set echec {}
+  set deplaces {}
+  set aCopier {}
+  if {[catch {file mkdir $nouveau} err]} { set echec $err }
+  if {$echec eq {}} {
+    foreach src $items {
+      set dst [file join $nouveau [file tail $src]]
+      if {[file exists $dst]} { set echec "[file nativename $dst]: already exists" ; break }
+      if {[catch {file rename $src $dst}]} { lappend aCopier $src $dst } else { lappend deplaces $src $dst }
+    }
+  }
+  # (another disk: copied by blocks, with the progress)
+  set copies {}
+  if {$echec eq {} && [llength $aCopier]} {
+    set fichiers {}
+    set total 0
+    foreach {src dst} $aCopier {
+      if {[file isdirectory $src]} {
+        set pile [list $src]
+        while {[llength $pile]} {
+          set d [lindex $pile end] ; set pile [lrange $pile 0 end-1]
+          foreach f [glob -nocomplain -directory $d * .*] {
+            if {[file tail $f] in {. ..}} { continue }
+            if {[file isdirectory $f]} { lappend pile $f ; continue }
+            lappend fichiers $f [file join $dst [string range $f [string length $src]+1 end]]
+            incr total [file size $f]
+          }
+        }
+      } else {
+        lappend fichiers $src $dst
+        incr total [file size $src]
+      }
+    }
+    set w .sibyDemenagement
+    catch {
+      toplevel $w
+      wm title $w Siby
+      ttk::label $w.l -text "[file nativename $ancien] → [file nativename $nouveau]" -padding {16 12 16 6}
+      ttk::progressbar $w.p -length 420 -maximum [expr {max($total, 1)}]
+      pack $w.l -side top -fill x
+      pack $w.p -side top -padx 16 -pady {0 16}
+      wm protocol $w WM_DELETE_WINDOW { }
+      update
+    }
+    set fait 0
+    foreach {src dst} $aCopier { lappend copies $dst }
+    if {[catch {
+      foreach {src dst} $fichiers {
+        file mkdir [file dirname $dst]
+        set a [open $src rb] ; set b [open $dst wb]
+        while {![eof $a]} {
+          incr fait [fcopy $a $b -size 8388608]
+          catch {$w.p configure -value $fait ; update}
+        }
+        close $a ; close $b
+        catch {file mtime $dst [file mtime $src]}
+      }
+    } err]} {
+      catch {close $a} ; catch {close $b}
+      set echec $err
+    }
+    catch {destroy $w}
+  }
+  if {$echec ne {}} {
+    # (nothing lost: the copies removed, the renamed items back)
+    foreach dst $copies { catch {file delete -force $dst} }
+    foreach {src dst} $deplaces { catch {file rename $dst $src} }
+    catch {::sibyEcrireDossier $ancien}
+    catch {tk_messageBox -icon error -type ok -title Siby -message "[file nativename $nouveau]\n\n$echec"}
+    return $ancien
+  }
+  foreach {src dst} $aCopier {
+    catch {file delete -force $src}
+    lappend deplaces $src $dst
+  }
+  catch {file delete $ancien}
+  # the paths in the settings
+  set carte {}
+  foreach {a n} $deplaces {
+    lappend carte $a $n [file nativename $a] [file nativename $n] \
+        [string map {\\ \\\\} [file nativename $a]] [string map {\\ \\\\} [file nativename $n]]
+  }
+  foreach f [glob -nocomplain -directory $dossierConfig -types f *.dat] {
+    if {[catch {
+      set c [open $f r] ; fconfigure $c -encoding utf-8 ; set t [read $c] ; close $c
+      set t2 [string map $carte $t]
+      if {$t2 ne $t} { set c [open $f w] ; fconfigure $c -encoding utf-8 ; puts -nonewline $c $t2 ; close $c }
+    }]} { catch {close $c} }
+  }
+  catch {::sibyEcrireDossier $nouveau}
+  catch {
+    set c [open [file join $nouveau "moved-from-folder.txt"] a]
+    puts $c "[clock format [clock seconds]]: [file nativename $ancien]"
+    close $c
+  }
+  return $nouveau
+}
+
 set sibyDocsDir [::sibyDossierDocuments]
+# (a folder chosen in Options: Siby's files moved there now)
+if {![info exists ::env(SIBY_DOCUMENTS)] || $::env(SIBY_DOCUMENTS) eq {}} {
+  lassign [::sibyLireDossier] - ancienDossier
+  if {$ancienDossier ne {}} {
+    set cfg [expr {$windowsOS ? [file join $sibyDocsDir config] : [file join ~ .scidvspc config]}]
+    set sibyDocsDir [::sibyDeplacerDossier $ancienDossier $sibyDocsDir $cfg]
+  }
+  unset -nocomplain ancienDossier cfg
+}
 catch {file mkdir $sibyDocsDir}
 
 if {$windowsOS} {
@@ -599,6 +820,7 @@ if {$windowsOS} {
   catch {::sibyDemenager $scidUserDir $sibyDocsDir {Gaby {Siby games.*} {Siby live.*}} [file join $scidUserDir config]}
 }
 
+catch {::sibyChrono documents}
 # scidConfigDir, scidDataDir, scidLogDir:
 #   Location of Scid configuration, data and log files.
 set scidConfigDir [file nativename [file join $scidUserDir "config"]]
@@ -725,6 +947,7 @@ createFont Menu
 createFont Small
 createFont Tiny
 createFont Fixed
+catch {::sibyChrono fonts}
 
 # Analysis command: to start chess analysis engine.
 set analysisCommand ""
@@ -2056,6 +2279,7 @@ proc makeScidDir {dir} {
 makeScidDir $scidConfigDir
 makeScidDir $scidDataDir
 makeScidDir $scidLogDir
+catch {::sibyChrono folders}
 
 # moveOldConfigFiles removed S.A
 
@@ -2745,7 +2969,9 @@ font create font_SmallItalic -family $font -size $fontsize -slant italic
 
 # Hidden-file dialog hack
 # https://sourceforge.net/p/pure-data/patches/208/
+catch {::sibyChrono options}
 catch {tk_getOpenFile -with-invalid-argument}
+catch {::sibyChrono dialogs}
 namespace eval ::tk::dialog::file {
   variable showHiddenBtn 1
   variable showHiddenVar 0

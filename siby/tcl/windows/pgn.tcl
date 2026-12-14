@@ -124,6 +124,9 @@ namespace eval pgn {
     set w .pgnWin
 
     if {[winfo exists $w]} {
+      # (Siby: the notation left in no group, its group gone while the
+      # preparation's Notation tab had it: back in a group)
+      catch ::moderne::prepa::reloger
       raiseWin $w
       return
     }

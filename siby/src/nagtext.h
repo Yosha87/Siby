@@ -26,7 +26,7 @@ const char * evalNagsRegular [] =
    "□",               // $8      8 singular move (no reasonable alternatives)
    "worst",           // $9      9 worst move
    "=",               // $10    10 drawish position
-   "=, quiet",        // $11    11 equal chances, quiet position (DR: traditional =)
+   "=",               // $11    11 equal chances, quiet position (Siby: "=" as on Lichess, not "=, quiet")
    "↹",               // $12    12 equal chances, active position (DR: ECO ->/<-)
    "~",               // $13    13 unclear position (DR: emerging &)
    "+=",              // $14    14 White has a slight advantage (DR: +=)

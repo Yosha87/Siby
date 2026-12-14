@@ -1358,10 +1358,7 @@ proc ::moderne::prepa::suivreNotation {{essai 0}} {
   # (viewable: a hidden Lab page leaves its windows "mapped")
   # (and the preparation's own place in the main window: viewable stops at
   # its embedded window)
-  set c .fdock[string range $w 1 end]
-  set ici [expr {[winfo exists $w.nb] && [$w.nb select] eq "$w.nb.notation" && [winfo viewable $w.nb.notation]
-                 && [winfo exists $c] && [winfo viewable $c] && ![::moderne::prepa::couvert]}]
-  if {$ici} { emprunterNotation ; return }
+  if {[ici]} { emprunterNotation ; return }
   rendreNotation
   # (the tab in front but its page not shown yet: Windows maps the windows
   # a moment later; tried again a few times)
@@ -1369,6 +1366,14 @@ proc ::moderne::prepa::suivreNotation {{essai 0}} {
       && [winfo exists .fdock[string range $w 1 end]] && [::moderne::lab::cache [::docking::find_tbn .fdock[string range $w 1 end]]] == 0} {
     after 100 [list ::moderne::prepa::suivreNotation [incr essai]]
   }
+}
+
+### Is the preparation's Notation tab in front and on screen?
+proc ::moderne::prepa::ici {} {
+  variable w
+  set c .fdock[string range $w 1 end]
+  expr {[winfo exists $w.nb] && [$w.nb select] eq "$w.nb.notation" && [winfo viewable $w.nb.notation]
+        && [winfo exists $c] && [winfo viewable $c] && ![::moderne::prepa::couvert]}
 }
 
 proc ::moderne::prepa::emprunterNotation {} {
@@ -1433,6 +1438,57 @@ proc ::moderne::prepa::rendreNotation {} {
     }
     catch {raise $f}
   }
+  # (its group gone meanwhile: the notation would be in no group, seen
+  # nowhere, and Windows › Notation did nothing; Yosha 2026-11-26)
+  reloger
+}
+
+### The notation in no group (not lent, not in a tab): back into a group of
+### the layout, in front: the game list's group (the notation's own in the
+### default layout), else the first group there is
+proc ::moderne::prepa::reloger {} {
+  variable pretNotation
+  set f .fdockpgnWin
+  # (still lent while the Notation tab is not on screen: given back first,
+  # which comes back here)
+  if {$pretNotation ne {} && ![ici]} {
+    catch {::moderne::onglets::journal "notation lent with the Notation tab not shown: given back"}
+    rendreNotation
+    return 1
+  }
+  if {$pretNotation ne {} || ![winfo exists $f]} { return 0 }
+  set nb [::docking::find_tbn $f]
+  if {$nb ne {} && [winfo exists $nb] && $f in [$nb tabs]} { return 0 }
+  # (a group on screen, the game list's first; not the preparation's,
+  # not the board's: behind the board; not an engine's: one tab rule)
+  set groupes {}
+  catch {
+    set g [::docking::find_tbn .fdockglistWin]
+    if {$g ne {} && ".fdockglistWin" in [$g tabs]} { lappend groupes $g }
+  }
+  lappend groupes {*}[lsort -dictionary [array names ::docking::tbs]]
+  set cible {}
+  foreach vu {1 0} {
+    foreach g $groupes {
+      if {![winfo exists $g] || [winfo class $g] ne "TNotebook" || ![llength [$g tabs]]} { continue }
+      if {".fdockprepaWin" in [$g tabs] || ".fdockmain" in [$g tabs] || [::moderne::rangement::groupeMoteur $g] || ($vu && ![winfo viewable $g])} { continue }
+      set cible $g ; break
+    }
+    if {$cible ne {}} { break }
+  }
+  if {$cible eq {}} { return 0 }
+  catch {place forget $f}
+  if {[catch {
+    $cible add $f -text [T "Notation" "Notation"]
+    $cible select $f
+  } e]} {
+    catch {::moderne::onglets::journal "notation in no group: not put back ($e)"}
+    return 0
+  }
+  catch {raise $f}
+  catch ::docking::setTabStatus
+  catch {::moderne::onglets::journal "notation in no group: put back in $cible"}
+  return 1
 }
 
 proc ::moderne::prepa::majBiblio {} {

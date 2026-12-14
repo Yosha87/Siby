@@ -491,7 +491,7 @@ proc ::moderne::moteur::changerLignes {n d} {
   dict set lignesMem [nom $n] $v
   if {$toby} {
     catch {::moderne::toby::afficher $n}
-    after idle [list catch [list ::moderne::toby::ajusterHauteur $n]]
+    after idle [list catch [list ::moderne::toby::ajusterHauteur $n 0]]
     return
   }
   # (the engine computes at least one line: the evaluation)
@@ -501,36 +501,31 @@ proc ::moderne::moteur::changerLignes {n d} {
     changePVSize $n
   }
   catch {lignes $n}
-  after idle [list ::moderne::moteur::ajusterHauteur $n]
 }
 
-### Height of the engine window: bar + one row per line
+### Rows an engine panel is sized for, whatever the number of lines shown:
+### the panel's height no longer follows that number (going from 4 to 0
+### lines shrank the panels and grew the board, Yosha 2026-12-01: the user
+### sets the panels' height by hand if she wants), more lines scroll
+proc ::moderne::moteur::rangsPanneau {} { return 4 }
+
+### Height of the engine window: bar + header + column titles + 4 rows
 proc ::moderne::moteur::ajusterHauteur {n} {
   set w .analysisWin$n
   if {![winfo exists $w.b]} { return }
   if {[winfo exists $w.toby]} { return }
   # Toby before its table: the height it had last time
   variable hauteurMem
-  if {[string match -nocase *toby* [nom $n]] && [dict exists $hauteurMem "[nom $n]|toby|[::moderne::toby::rangsTableau [lignesDefaut [nom $n]]]"]} {
-    catch {::moderne::docks::ajusterHauteur .fdockanalysisWin$n [dict get $hauteurMem "[nom $n]|toby|[::moderne::toby::rangsTableau [lignesDefaut [nom $n]]]"]}
+  if {[string match -nocase *toby* [nom $n]] && [dict exists $hauteurMem "[nom $n]|toby|[rangsPanneau]"]} {
+    catch {::moderne::docks::ajusterHauteur .fdockanalysisWin$n [dict get $hauteurMem "[nom $n]|toby|[rangsPanneau]"]}
     return
   }
-  set nb [vues $n]
-  # engine not ready yet: the number of lines it will have (otherwise the
-  # height would be redone at its first lines and the board would move)
-  if {![info exists ::analysis(uciok$n)] || !$::analysis(uciok$n)} {
-    variable lignesMem
-    set nom [nom $n]
-    set nb [lignesDefaut $nom]
-    set r [regle $n MultiPV]
-    if {$r ne {} && ![dict exists $lignesMem $nom]} { set nb $r }
-  }
-  set nb [rangsVisibles $nb]
+  set nb [rangsPanneau]
   set ligne [pasLigne]
   variable barreMesuree [winfo reqheight $w.b]
   set h [expr {[winfo reqheight $w.b] + $nb * $ligne + 10}]
   if {[winfo exists $w.entete]} { incr h [winfo reqheight $w.entete] }
-  if {[winfo exists $w.colonnes] && [winfo manager $w.colonnes] ne {}} { incr h [winfo reqheight $w.colonnes] }
+  if {[winfo exists $w.colonnes]} { incr h [winfo reqheight $w.colonnes] }
   if {[winfo exists $w.text] && [winfo manager $w.text] ne {}} { incr h [winfo reqheight $w.text] }
   # The evaluation header and the column titles appear with the first
   # lines: until then, the height this engine had last time (so the board
@@ -577,15 +572,10 @@ proc ::moderne::moteur::hauteurPrevue {n} {
   variable lignesMem
   set nom [lindex [lindex $::engines(list) $n] 0]
   if {$nom eq {}} { return {} }
-  if {[string match -nocase *toby* $nom] && [dict exists $hauteurMem "$nom|toby|[::moderne::toby::rangsTableau [lignesDefaut $nom]]"]} {
-    return [dict get $hauteurMem "$nom|toby|[::moderne::toby::rangsTableau [lignesDefaut $nom]]"]
+  if {[string match -nocase *toby* $nom] && [dict exists $hauteurMem "$nom|toby|[rangsPanneau]"]} {
+    return [dict get $hauteurMem "$nom|toby|[rangsPanneau]"]
   }
-  set nb [lignesDefaut $nom]
-  catch {
-    set r [regle $n MultiPV]
-    if {$r ne {} && ![dict exists $lignesMem $nom]} { set nb $r }
-  }
-  set nb [rangsVisibles $nb]
+  set nb [rangsPanneau]
   if {[dict exists $hauteurMem "$nom|$nb"]} { return [dict get $hauteurMem "$nom|$nb"] }
   return {}
 }
@@ -606,18 +596,10 @@ proc ::moderne::moteur::hauteurEstimee {n} {
   set barre [expr {[info exists barreMesuree] ? $barreMesuree : $ls + 13}]
   set pas [pasLigne]
   if {[string match -nocase *toby* $nom]} {
-    set r [::moderne::toby::rangsTableau [lignesDefaut $nom]]
-    if {$r == 0} { return [expr {$barre + $entete + 2}] }
+    set r [rangsPanneau]
     return [expr {$barre + $entete + $titres + $r * $pas + 6 + 2}]
   }
-  set nb [lignesDefaut $nom]
-  catch {
-    set r [regle $n MultiPV]
-    variable lignesMem
-    if {$r ne {} && ![dict exists $lignesMem $nom]} { set nb $r }
-  }
-  set nb [rangsVisibles $nb]
-  if {$nb == 0} { set titres 0 }
+  set nb [rangsPanneau]
   return [expr {$barre + $nb * $pas + 10 + $entete + $titres}]
 }
 
@@ -720,11 +702,19 @@ proc ::moderne::moteur::texteLimite {v} {
   return $v
 }
 
+### The limits offered: a neural network (Leela, a few thousand nodes a
+### second) from 10 k; a CPU engine (Stockfish, millions a second) from 1 M
+### (Yosha 2026-11-30: 10 k and 100 k nodes made no sense for Stockfish)
+proc ::moderne::moteur::choixLimite {n} {
+  if {[reseauNeurones $n]} { return {0 10000 100000 1000000 10000000} }
+  return {0 1000000 10000000 100000000}
+}
+
 proc ::moderne::moteur::menuLimite {n X Y} {
   set m .menuLimite$n
   catch {destroy $m}
   menu $m -tearoff 0
-  foreach v {0 10000 100000 1000000 10000000} {
+  foreach v [choixLimite $n] {
     $m add command -label [expr {$v == 0 ? [T "∞ (sans limite)" "∞ (no limit)"] : "[texteLimite $v] [T nœuds nodes]"}] \
         -command [list ::moderne::moteur::changerLimite $n $v]
   }
@@ -841,6 +831,8 @@ proc ::moderne::moteur::entete {n} {
   pack $f.pt -side left -padx {10 4}
   pack $f.ev -side left -padx {0 10}
   pack $f.det -side left
+  $f.det configure -anchor w
+  bind $f <Configure> [list ::moderne::moteur::ajusterEntete $n]
   # Column titles, at the height of Toby's (the moves of both start at
   # the same level when they are side by side)
   set c [canvas $w.colonnes -highlightthickness 0 -borderwidth 0 -background [::moderne::c surface] \
@@ -935,7 +927,32 @@ proc ::moderne::moteur::majEntete {n} {
   }
   if {!$actif} { lappend det [T "en pause" "paused"] }
   if {$termine} { lappend det "[T terminé done] ([texteLimite [limite $n]] [T nœuds nodes])" }
-  $f.det configure -text [join $det "  •  "]
+  variable detailsEntete
+  set detailsEntete($n) [list $det $termine]
+  ajusterEntete $n
+}
+
+### The header's details shortened to the panel's width, never cut
+### (Yosha 2026-11-30, a narrow Stockfish panel: "lepth 36 … done (100 M
+### nodes" cut on both sides): "done" without its limit, then without the
+### speed, then the depth alone
+proc ::moderne::moteur::ajusterEntete {n} {
+  variable detailsEntete
+  set f .analysisWin$n.entete
+  if {![winfo exists $f.det] || ![info exists detailsEntete($n)]} { return }
+  lassign $detailsEntete($n) det termine
+  set dispo [expr {[winfo width $f] - [winfo reqwidth $f.pt] - [winfo reqwidth $f.ev] - 24}]
+  set essais [list $det]
+  if {$termine} { lappend essais [lreplace $det end end [T terminé done]] }
+  set court [lsearch -all -inline -not -glob [lindex $essais end] "*/s"]
+  lappend essais $court
+  lappend essais [lrange $court 0 0]
+  set texte [join [lindex $essais end] "  •  "]
+  foreach e $essais {
+    set t [join $e "  •  "]
+    if {[winfo width $f] <= 1 || [font measure font_Small $t] <= $dispo} { set texte $t ; break }
+  }
+  if {[$f.det cget -text] ne $texte} { $f.det configure -text $texte }
 }
 
 proc ::moderne::moteur::apresMarcheArret {cmd args} {

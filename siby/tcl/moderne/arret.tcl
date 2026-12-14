@@ -104,6 +104,10 @@ namespace eval ::moderne::sante {
   array set attente {}
   variable vu                 ;# vu(n) = pipe of engine n once it answered a readyok
   array set vu {}             ;# (before: still loading, e.g. Toby's networks)
+  variable dernier {}         ;# when the last check ran
+  variable retard 3000        ;# ms late: Siby itself was held up, not judged
+  variable doute              ;# doute(n) = the overdue ping being confirmed
+  array set doute {}
   # (SIBY_SANTE_PERIODE=ms: more often, for the tests)
   if {[info exists ::env(SIBY_SANTE_PERIODE)] && [string is integer -strict $::env(SIBY_SANTE_PERIODE)]} {
     set periode $::env(SIBY_SANTE_PERIODE)
@@ -179,7 +183,24 @@ proc ::moderne::sante::verifier {} {
   global analysis
   variable pings
   variable delai
+  variable periode
+  variable dernier
+  variable retard
+  variable attente
   set t [clock milliseconds]
+  # (Siby's own loop late: Siby was held up, e.g. the computer busy with a
+  # video call; the engines' answers may still wait unread. The waits start
+  # again from now instead of counting as engines not answering: Yosha
+  # 2026-11-19, both engines "not answering" at the same second, then Siby
+  # closed)
+  if {$dernier ne {} && $t - $dernier > $periode + $retard} {
+    catch {::moderne::journal "Siby: engine check [expr {$t - $dernier - $periode}] ms late, the waits restarted"}
+    foreach n [array names pings] { lassign $pings($n) k envoi ; set pings($n) [list $k $t] }
+    foreach n [array names attente] { set attente($n) $t }
+    set dernier $t
+    return
+  }
+  set dernier $t
   for {set n 0} {$n < [llength $::engines(list)]} {incr n} {
     if {![winfo exists .analysisWin$n] || ![info exists analysis(pipe$n)] || $analysis(pipe$n) eq {}} { unset -nocomplain pings($n) ; continue }
     if {![info exists analysis(analyzeMode$n)] || !$analysis(analyzeMode$n)} { unset -nocomplain pings($n) ; continue }
@@ -189,21 +210,45 @@ proc ::moderne::sante::verifier {} {
     if {![info exists vu($n)] || $vu($n) ne $analysis(pipe$n)} { unset -nocomplain attente($n) ; continue }
     if {[info exists pings($n)]} {
       lassign $pings($n) k envoi
-      if {$t - $envoi >= $delai} { bloque $n }
+      if {$t - $envoi >= $delai} { douter $n ping $envoi }
       continue
     }
     # (not while Siby itself waits for a readyok, a position just sent; but
     # waiting for it too long is a hang as well)
-    variable attente
     if {[info exists analysis(waitForReadyOk$n)] && $analysis(waitForReadyOk$n)} {
       if {![info exists attente($n)]} { set attente($n) $t }
-      if {$t - $attente($n) >= $delai} { unset attente($n) ; bloque $n }
+      if {$t - $attente($n) >= $delai} { douter $n attente $attente($n) }
       continue
     }
     unset -nocomplain attente($n)
     set pings($n) [list 1 $t]
     catch {sendToEngine $n isready}
   }
+}
+
+### Engine n seems not to answer (quoi: our ping or Siby's own wait, since
+### depuis): judged 2 s later, once the answers already there have been
+### read; still waiting for the same one then: stopped
+proc ::moderne::sante::douter {n quoi depuis} {
+  variable doute
+  if {[info exists doute($n)]} { return }
+  set doute($n) [list $quoi $depuis]
+  after 2000 [list ::moderne::sante::confirmer $n $quoi $depuis]
+}
+proc ::moderne::sante::confirmer {n quoi depuis} {
+  global analysis
+  variable doute
+  variable pings
+  variable attente
+  unset -nocomplain doute($n)
+  if {![winfo exists .analysisWin$n] || ![info exists analysis(pipe$n)] || $analysis(pipe$n) eq {}} { return }
+  if {$quoi eq "ping"} {
+    if {![info exists pings($n)] || [lindex $pings($n) 1] != $depuis} { return }
+  } else {
+    if {![info exists attente($n)] || $attente($n) != $depuis} { return }
+    if {![info exists analysis(waitForReadyOk$n)] || !$analysis(waitForReadyOk$n)} { return }
+  }
+  bloque $n
 }
 
 ### Engine n does not answer: stopped (its whole process tree), restarted
@@ -239,6 +284,8 @@ proc ::moderne::arret::verifier {} {
   if {![file exists $f] || [file size $f] == 0} { return }
   set dest [file join $::scidUserDir "recuperation-[clock format [file mtime $f] -format %Y-%m-%d_%H%M].pgn"]
   catch {file rename -force $f $dest}
+  catch {::sibyChrono "games recovered from the last shutdown: [file tail $dest]"}
+  catch {::moderne::journal "Siby: games recovered from the last shutdown in [file tail $dest]"}
   after 3000 [list ::moderne::arret::annoncer $dest]
 }
 

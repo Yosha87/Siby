@@ -1344,6 +1344,8 @@ proc ::moderne::mesbases::menu {f X Y} {
         -command [list after idle [list ::moderne::mesbases::ranger $f {}]]
   }
   $m add cascade -label [T "Déplacer vers" "Move to"] -menu $mg
+  $m add command -label [T "Renommer la base…" "Rename the database…"] \
+      -command [list after idle [list ::moderne::mesbases::renommerBase $f]]
   $m add separator
   $m add command -label [T "Retirer l'icône" "Remove the tile"] -accelerator [T Suppr Del] \
       -command [list after idle [list ::moderne::mesbases::retirer $f]]
@@ -1357,6 +1359,162 @@ proc ::moderne::mesbases::menu {f X Y} {
 proc ::moderne::mesbases::copierChemin {f} {
   clipboard clear
   clipboard append [file nativename $f]
+}
+
+### Right click > Rename the database (Yosha 2026-11-19): every file of the
+### database renamed at once, closed first and reopened if it was open; its
+### tile keeps its place, binder, padlock and the settings that name it
+proc ::moderne::mesbases::renommerBase {f} {
+  set d .mesBasesRenommer
+  catch {destroy $d}
+  toplevel $d
+  wm title $d [T "Renommer la base" "Rename the database"]
+  wm transient $d .
+  set racine [file rootname [file tail $f]]
+  if {[string match -nocase *.pgn.gz $f]} { set racine [file rootname $racine] }
+  set ::moderne::mesbases::saisie $racine
+  ttk::frame $d.f -padding 14
+  pack $d.f -fill both -expand 1
+  ttk::label $d.f.l -text [T "Nom :" "Name:"]
+  ttk::entry $d.f.e -textvariable ::moderne::mesbases::saisie -width 36
+  ttk::frame $d.f.b
+  ttk::button $d.f.b.ok -text OK -command [list ::moderne::mesbases::finRenommerBase $f]
+  ttk::button $d.f.b.annuler -text [T Annuler Cancel] -command [list destroy $d]
+  pack $d.f.l -anchor w
+  pack $d.f.e -fill x -pady 8
+  pack $d.f.b -anchor e
+  pack $d.f.b.annuler $d.f.b.ok -side right -padx {6 0}
+  bind $d.f.e <Return> [list ::moderne::mesbases::finRenommerBase $f]
+  bind $d <Escape> [list destroy $d]
+  catch {::moderne::repeindre $d}
+  catch {placeWinOverParent $d .}
+  $d.f.e selection range 0 end
+  focus $d.f.e
+}
+proc ::moderne::mesbases::finRenommerBase {f} {
+  set n [string trim $::moderne::mesbases::saisie]
+  catch {destroy .mesBasesRenommer}
+  set err [renommerFichiers $f $n]
+  if {$err ne {} && $err ne "="} {
+    tk_messageBox -parent [::moderne::mesbases::parent] -icon error -type ok -title Siby -message $err
+  }
+}
+
+### The files of database f (.si4 path or PGN file), as {from to} pairs for
+### the new name n, only those that exist
+proc ::moderne::mesbases::fichiersBase {f n} {
+  set dir [file dirname $f]
+  if {[estPgn $f]} {
+    set ext [expr {[string match -nocase *.pgn.gz $f] ? ".pgn.gz" : [string range $f end-3 end]}]
+    return [list [list $f [file join $dir $n$ext]]]
+  }
+  set r [file rootname $f]
+  set l {}
+  foreach x {.si4 .sn4 .sg4 .stc .sia .sbl .online.sbl .ajouts.sbl .ajouts.online.sbl .sbp .sbc .maj.json .classical.sbl .classical.online.sbl .rapid.sbl .rapid.online.sbl .blitz.sbl .blitz.online.sbl .classical.ajouts.sbl .classical.ajouts.online.sbl .rapid.ajouts.sbl .rapid.ajouts.online.sbl .blitz.ajouts.sbl .blitz.ajouts.online.sbl} {
+    if {[file exists $r$x]} { lappend l [list $r$x [file join $dir $n$x]] }
+  }
+  return $l
+}
+
+### Renames database f to n. Returns {} when done, "=" when nothing was to
+### do, or the message to show
+proc ::moderne::mesbases::renommerFichiers {f n} {
+  set f [chemin $f]
+  if {$n eq {}} { return "=" }
+  if {[regexp {[/\\:*?"<>|]} $n] || [string index $n end] eq "." || $n in {. ..}} {
+    return [T "Ce nom ne peut pas servir de nom de fichier." "This name cannot be used as a file name."]
+  }
+  set paires [fichiersBase $f $n]
+  set nouveau [lindex $paires 0 1]
+  if {$nouveau eq {} || ![file exists $f]} { return [T "Base introuvable." "Database not found."] }
+  if {$nouveau eq $f} { return "=" }
+  # (a change of case only, on Windows: the same file)
+  set casse [expr {[string equal -nocase $nouveau $f]}]
+  if {!$casse} {
+    foreach p $paires {
+      if {[file exists [lindex $p 1]]} {
+        return [T "« [file tail [lindex $p 1]] » existe déjà." "\"[file tail [lindex $p 1]]\" already exists."]
+      }
+    }
+  }
+  set gaby {}
+  catch {set gaby [chemin [::moderne::gaby::trouverFichier]]}
+  if {$f eq $gaby || (![catch {::moderne::enligne::estBaseEnLigne $f} oui] && $oui)} {
+    return [T "Cette base ne peut pas être renommée." "This database cannot be renamed."]
+  }
+  # closed first (its files cannot be renamed while open on Windows)
+  set b [slot $f]
+  set courante [sc_base current]
+  if {$b} {
+    catch {::file::Close $b}
+    if {[slot $f]} { return "=" }
+  }
+  set faits {}
+  set echec {}
+  foreach p $paires {
+    lassign $p de vers
+    if {$casse} {
+      set code [catch {file rename -force $de $vers.siby-tmp ; file rename -force $vers.siby-tmp $vers} e]
+    } else {
+      set code [catch {file rename $de $vers} e]
+    }
+    if {$code} { set echec $e ; break }
+    lappend faits $p
+  }
+  if {$echec ne {}} {
+    # (all or nothing: the files already renamed get their name back)
+    foreach p [lreverse $faits] { catch {file rename -force [lindex $p 1] [lindex $p 0]} }
+    if {$b} { set ::file::discret 1 ; catch {::file::Open [expr {[estPgn $f] ? $f : [file rootname $f]}]} ; set ::file::discret 0 }
+    return "[T "La base n'a pas pu être renommée :" "The database could not be renamed:"]\n$echec"
+  }
+  remplacerChemin $f $nouveau
+  if {$b} {
+    set ::file::discret 1
+    catch {::file::Open [expr {[estPgn $nouveau] ? $nouveau : [file rootname $nouveau]}]}
+    set ::file::discret 0
+    if {$courante != $b && [sc_base inUse $courante]} { catch {::file::SwitchToBase $courante} }
+  }
+  choisir $nouveau
+  remplir
+  catch ::options.write
+  return {}
+}
+
+### Every setting naming database f (with or without .si4) now names g
+proc ::moderne::mesbases::remplacerChemin {f g} {
+  variable groupes
+  variable ouvertures
+  variable apercus
+  variable nbPgnCache
+  set formes [list $f $g]
+  if {![estPgn $f]} { lappend formes [file rootname $f] [file rootname $g] }
+  set changer [list apply {{x formes} {
+    foreach {a b} $formes {
+      if {$x eq $a} { return $b }
+      if {[catch {file normalize $x} nx] == 0 && $nx eq $a} { return $b }
+    }
+    return $x
+  }}]
+  foreach v {::moderne::mesBases ::moderne::basesRetirees ::moderne::cadenas ::moderne::sansCadenas
+             ::moderne::refRefusees ::moderne::basesExploration} {
+    if {[info exists $v]} { set $v [lmap x [set $v] {{*}$changer $x $formes}] }
+  }
+  foreach v {::moderne::fichierReference ::moderne::gaby::fichier ::moderne::profilRepB ::moderne::profilRepN} {
+    if {[info exists $v] && [set $v] ne {}} { set $v [{*}$changer [set $v] $formes] }
+  }
+  foreach v {groupes ouvertures apercus} {
+    if {![info exists $v]} { continue }
+    set d {}
+    dict for {k x} [set $v] { dict set d [{*}$changer $k $formes] $x }
+    set $v $d
+  }
+  catch {unset nbPgnCache($f)}
+  # the recent files (Open recent)
+  catch {
+    global recentFiles
+    set recentFiles(data) [lmap x $recentFiles(data) {{*}$changer $x $formes}]
+    ::recentFiles::save
+  }
 }
 
 ### Right click > Clean up the database (Yosha 2026-11-06): the games marked
@@ -1774,7 +1932,9 @@ proc ::moderne::mesbases::enregistrerSous {} {
     catch {set dossierSous [file dirname [sc_base filename [sc_base current]]]}
     if {![file isdirectory $dossierSous]} { set dossierSous [file normalize ~] }
   }
-  set types [list [list [T "Base Siby" "Siby database"] {.si4}] [list [T "Fichier PGN" "PGN file"] {.pgn}] [list [T "Tous les fichiers" "All files"] *]]
+  # (both kinds first: .si4 alone hid the PGN files, Yosha 2026-11-20)
+  set types [list [list [T "Bases (.si4 et .pgn)" "Databases (.si4 and .pgn)"] {.si4 .pgn}] \
+      [list [T "Base Siby" "Siby database"] {.si4}] [list [T "Fichier PGN" "PGN file"] {.pgn}] [list [T "Tous les fichiers" "All files"] *]]
   set opts [list -parent . -title [T "Enregistrer la partie dans…" "Save the game in…"] \
       -filetypes $types -defaultextension .si4 -initialdir $dossierSous]
   # (an existing file is not replaced: the game is added to it)
@@ -1782,6 +1942,11 @@ proc ::moderne::mesbases::enregistrerSous {} {
   if {$f eq {}} { return }
   set f [file normalize $f]
   set dossierSous [file dirname $f]
+  enregistrerDansFichier $f
+}
+
+### The current game saved in file f (.si4 or .pgn, made if missing)
+proc ::moderne::mesbases::enregistrerDansFichier {f} {
   set ext [string tolower [file extension $f]]
   if {$ext ni {.si4 .pgn}} { set f "[file rootname $f].si4" ; set ext .si4 }
   set b [slot $f]
@@ -1821,6 +1986,57 @@ proc ::moderne::mesbases::enregistrerSous {} {
   catch {::windows::switcher::Refresh}
   catch {::windows::gamelist::Refresh}
   ::moderne::direct::annonceBreve "[T "Partie enregistrée dans" "Game saved in"] [file tail $tuile]"
+}
+
+### Ctrl+Shift+S: where to save the game, as ChessBase (Yosha 2026-11-20):
+### the open databases, then the ones opened lately in My databases, then
+### another database or PGN file. Only the ones a game can be added to.
+proc ::moderne::mesbases::menuEnregistrer {m} {
+  variable ouvertures
+  $m delete 0 end
+  set vus {}
+  set n 0
+  for {set i 1} {$i <= [sc_base count total]} {incr i} {
+    if {$i == [sc_info clipbase] || ![sc_base inUse $i] || [sc_base isReadOnly $i]} { continue }
+    set f [sc_base filename $i]
+    if {[catch {cadenassee $f} c] == 0 && $c} { continue }
+    lappend vus [chemin $f]
+    $m add command -label [::moderne::nomBase $f] -command [list ::moderne::direct::enregistrerDans $i]
+    incr n
+  }
+  # (the ones opened lately, not open now: the most recent first, 8 at most)
+  set recents {}
+  if {[info exists ouvertures]} {
+    dict for {f t} $ouvertures { lappend recents [list $t $f] }
+  }
+  set k 0
+  foreach x [lsort -integer -decreasing -index 0 $recents] {
+    set f [lindex $x 1]
+    if {$k >= 8} { break }
+    if {[chemin $f] in $vus} { continue }
+    set ext [string tolower [file extension $f]]
+    if {$ext ni {.si4 .pgn} || ![file exists $f] || ![file writable $f]} { continue }
+    if {[catch {cadenassee $f} c] == 0 && $c} { continue }
+    if {!$k && $n} { $m add separator }
+    lappend vus [chemin $f]
+    set nom [expr {$ext eq ".si4" ? [file rootname [file tail $f]] : [file tail $f]}]
+    $m add command -label $nom -command [list ::moderne::mesbases::enregistrerDansFichier $f]
+    incr k
+  }
+  if {$n || $k} { $m add separator }
+  $m add command -label [T "Autre base ou fichier PGN…" "Another database or PGN file…"] \
+      -command ::moderne::mesbases::enregistrerSous
+}
+proc ::moderne::mesbases::choisirOuEnregistrer {} {
+  set m .menuEnregistrerSous
+  catch {destroy $m}
+  # (Tk's menu: ::moderne::mesbases::menu is the tiles' own)
+  ::menu $m -tearoff 0
+  menuEnregistrer $m
+  # (nothing but "Another…": its dialog at once)
+  if {[$m index end] == 0} { destroy $m ; enregistrerSous ; return }
+  lassign [winfo pointerxy .] X Y
+  tk_popup $m $X $Y
 }
 
 ################################################################################

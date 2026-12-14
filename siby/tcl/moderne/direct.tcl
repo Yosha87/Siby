@@ -552,7 +552,16 @@ proc ::moderne::direct::vueOuverte {} {
   if {[aLEcran $panneau]} { return 1 }
   set nb {}
   catch {set nb [::docking::find_tbn .fdock[string range $panneau 1 end]]}
-  expr {$nb ne {}}
+  if {$nb eq {}} { return 0 }
+  # (in the hidden cover, prepared while the list was shown or kept after a
+  # game view: open only while the game view is laid over the Lab; the
+  # board's bands went from the Lab after the list had been shown, Yosha
+  # 2026-12-09)
+  variable superpose
+  if {[string match .directCouvre* $nb]} {
+    return [expr {$superpose eq "partie" && [winfo exists .directCouvre] && [winfo ismapped .directCouvre]}]
+  }
+  return 1
 }
 
 proc ::moderne::direct::enSuperposition {} {
@@ -1095,8 +1104,10 @@ proc ::moderne::direct::etat {texte} {
 ################################################################################
 
 proc ::moderne::direct::chargerListe {} {
-  # (the empty list's own words, if Lichess sent none: cleared)
-  variable vide {}
+  # (while Lichess has not answered, the cards say so, not "No
+  # tournament": a minute of "No tournament" behind a busy Lichess queue,
+  # Yosha 2026-11-23)
+  variable vide [T "Chargement des tournois…" "Loading tournaments…"]
   variable onglet
   variable api
   variable page
@@ -1162,6 +1173,8 @@ proc ::moderne::direct::listeRecue {v} {
   if {![winfo exists $w]} { return }
   if {$v eq {}} {
     etat [messageErreur]
+    variable vide [messageErreur]
+    catch {if {[accueilVisible]} { remplirCartes }}
     # (tried again while the window is open and the list still empty)
     after [delaiReessai] {
       if {[winfo exists $::moderne::direct::w] && ![llength $::moderne::direct::tours] &&
@@ -2732,9 +2745,38 @@ proc ::moderne::direct::surLaPartie {} {
   expr {[sc_base current] == [baseLive] && [sc_game number] == $numLive($suivie)}
 }
 
-### At the last move of the main line (= "live")?
+### At the live position (the last move received, on the main line)? The
+### user's own moves played there go on after it in the main line until the
+### next move received makes them a variation
 proc ::moderne::direct::auDirect {} {
-  expr {[sc_var level] == 0 && [sc_pos isAt end]}
+  variable coupsLive
+  if {[sc_var level] != 0} { return 0 }
+  if {![info exists coupsLive]} { return [sc_pos isAt end] }
+  expr {[llength [sc_game moves coord]] == [llength $coupsLive]}
+}
+
+### The board at the live position: the main line's move after the moves
+### received (Yosha 2026-12-04: "Back to live" went to the end of the main
+### line, after the user's own moves played there)
+proc ::moderne::direct::allerDirect {} {
+  variable coupsLive
+  while {[sc_var level] > 0} { sc_var exit }
+  sc_move start
+  if {[llength $coupsLive]} { catch {sc_move forward [llength $coupsLive]} }
+}
+
+### Move m (SAN) received, the board at the live position: the main line
+### goes on with it; the user's own moves there, when they differ, become a
+### variation (like Lichess)
+proc ::moderne::direct::ajouterRecu {m} {
+  if {[sc_pos isAt end]} { sc_move addSan $m ; return }
+  set suivant [regsub -all {[+#!?]} [sc_game info nextMove] {}]
+  if {$suivant eq [regsub -all {[+#!?]} $m {}]} { sc_move forward ; return }
+  sc_var create
+  if {[catch {sc_move addSan $m} err]} { sc_var exit ; sc_var delete [expr {[sc_var count] - 1}] ; error $err }
+  sc_var exit
+  sc_var promote [expr {[sc_var count] - 1}]
+  sc_move forward
 }
 
 ### New moves of the followed game. On the board: they are added at the
@@ -2764,11 +2806,10 @@ proc ::moderne::direct::majPartieSuivie {} {
   if {[surLaPartie] && $prolonge} {
     set direct [auDirect]
     set offset [sc_pos pgnOffset]
-    while {[sc_var level] > 0} { sc_var exit }
-    sc_move end
+    allerDirect
     set ajoutes 0
     foreach m [lrange $coups $k end] {
-      if {[catch {sc_move addSan $m}]} { break }
+      if {[catch {ajouterRecu $m}]} { break }
       incr ajoutes
     }
     set coupsLive [lrange $coups 0 [expr {$k + $ajoutes - 1}]]
@@ -2776,7 +2817,7 @@ proc ::moderne::direct::majPartieSuivie {} {
     catch {completerEnTetes $pgn}
     catch {sc_game save $n}
     if {$direct} {
-      sc_move end
+      allerDirect
       set nouveaux 0
     } else {
       catch {sc_move pgn $offset}
@@ -2843,7 +2884,7 @@ proc ::moderne::direct::completerEnTetes {pgn} {
   sc_game tags set -extra $l
 }
 
-### "Back to live": last move of the main line
+### "Back to live": the last move received
 proc ::moderne::direct::revenirDirect {} {
   variable suivie
   variable nouveaux
@@ -2851,8 +2892,7 @@ proc ::moderne::direct::revenirDirect {} {
     if {$suivie ne {}} { suivre $suivie }
     return
   }
-  while {[sc_var level] > 0} { sc_var exit }
-  sc_move end
+  allerDirect
   set nouveaux 0
   updateBoard -pgn
   majPanneau
@@ -3021,7 +3061,7 @@ proc ::moderne::direct::enregistrer {} {
 ### the Save as dialog
 proc ::moderne::enregistrerSous {} {
   if {[catch {::moderne::direct::surLaPartie} live] || !$live} {
-    ::moderne::mesbases::enregistrerSous
+    ::moderne::mesbases::choisirOuEnregistrer
     return
   }
   ::moderne::direct::choisirBase
@@ -3380,19 +3420,29 @@ proc ::moderne::direct::ajusterBande {b} {
 ### "≈ 2480" or {}
 proc ::moderne::direct::niveauPartie {c} {
   set tag [expr {$c eq "B" ? "WhiteLevel" : "BlackLevel"}]
-  set src {} ; set niv {}
+  # (only a review made with today's method: an earlier one, with its floor
+  # "1400–", is made again when the review opens, Yosha 2026-12-04:
+  # "1400–" by the name, 1299 in the review)
+  set methode $::moderne::bilan::methodeNiveau
+  set niv {} ; set mov {} ; set m {}
   foreach {t v} [sc_game tags get Extra] {
     if {$t eq $tag && [string is integer -strict $v]} { set niv $v }
-    if {$t eq "${tag}Source" && $v eq "moves"} { set src a }
+    if {$t eq "${tag}Moves" && [string is integer -strict $v]} { set mov $v }
+    if {$t eq "LevelMethod"} { set m $v }
   }
-  if {$niv ne {}} { return [::moderne::niveau::affiche $niv 1 $src] }
+  if {$m eq $methode} {
+    # (the performance rating: with the ratings, else the moves only)
+    if {$mov ne {}} { return "≈ [expr {$niv ne {} ? $niv : $mov}]" }
+    if {$niv ne {}} { return "≈ $niv" }
+  }
   set f [::moderne::bilan::fichierCache [::moderne::bilan::coupsUci]]
   if {![file exists $f]} { return {} }
   set h [open $f r]
   fconfigure $h -encoding utf-8
   set pgn [lindex [read $h] 1]
   close $h
-  if {[regexp "$tag \"(\\d+)\"" $pgn -> v]} { return [::moderne::niveau::affiche $v 1 [expr {[regexp "${tag}Source \"moves\"" $pgn] ? "a" : {}}]] }
+  if {![string match "*LevelMethod \"$methode\"*" $pgn]} { return {} }
+  if {[regexp "${tag}Moves \"(\\d+)\"" $pgn -> m]} { return "≈ [expr {[regexp "$tag \"(\\d+)\"" $pgn -> v] ? $v : $m}]" }
   return {}
 }
 
@@ -3559,11 +3609,15 @@ proc ::moderne::direct::majBarre {} {
   }
 }
 
+### Every second while the live panel exists: its clocks run. A moment
+### when the panel was not seen (a layout or a cover changing) stopped the
+### loop for good: the clocks then moved only with each move (Yosha
+### 2026-11-30); it goes on, and only one loop runs
 proc ::moderne::direct::tic {} {
   variable panneau
+  after cancel ::moderne::direct::tic
   if {![winfo exists $panneau]} { return }
-  if {![vueOuverte]} { return }
-  catch majPanneau
+  if {[vueOuverte]} { catch majPanneau }
   after 1000 ::moderne::direct::tic
 }
 
@@ -4104,7 +4158,22 @@ proc ::moderne::direct::majJoueurs {{avecRef 1}} {
     ::moderne::biblio::remplirPrepa $f.pw.h.t $jRef $lui $c
     return
   }
-  ::moderne::biblio::remplirPrepa $f.pw.h.t {attente {}} $lui $c
+  # (the only game of the position before, followed: shown at once, and the
+  # reference searched without "searching…", Yosha 2026-12-13)
+  set prevu {}
+  if {$avecRef} {
+    set b [baseReference]
+    if {$b} { catch {set prevu [::moderne::biblio::previsionIci $b 0]} }
+  }
+  if {$prevu ne {}} {
+    lassign $prevu pRef pG pVals
+    catch {::moderne::tableau::titreGroupe $f.pw.h.t ref [::moderne::nomBase [sc_base filename $b]]}
+    ::moderne::biblio::remplirPrepa $f.pw.h.t $pRef $lui $c
+    ::moderne::biblio::remplirSeule $f.pw.b.pw.top.t $pG $pVals
+    $f.ref configure -text "[::moderne::nomBase [sc_base filename $b]][T " : " ": "]1 [T "partie dans cette position" "game in this position"]"
+  } else {
+    ::moderne::biblio::remplirPrepa $f.pw.h.t {attente {}} $lui $c
+  }
   if {!$avecRef} { return }
   # (not while a layout is being built: it calls "update", and the search,
   # 3 s on Gaby when the position is not in the instant library, then held
@@ -4121,10 +4190,16 @@ proc ::moderne::direct::majJoueurs {{avecRef 1}} {
     $f.ref configure -text [T "Aucune base de référence ouverte." "No reference database open."]
     return
   }
-  $f.ref configure -text "[::moderne::nomBase [sc_base filename $b]][T " : recherche…" ": searching…"]"
+  if {$prevu eq {}} {
+    $f.ref configure -text "[::moderne::nomBase [sc_base filename $b]][T " : recherche…" ": searching…"]"
+  }
   update idletasks
   # 2. the reference database (instant library when it has one)
-  set ref [::moderne::biblio::statsIci $b 0]
+  if {$prevu ne {}} {
+    set ref [::moderne::biblio::statsDiscretes $b 0]
+  } else {
+    set ref [::moderne::biblio::statsIci $b 0]
+  }
   if {[lindex $ref 0] == -1 || [::moderne::biblio::cle [sc_pos board]] ne $cle || ![winfo exists $f]} { return }
   set jRefCle $cle
   set jRef $ref
@@ -4619,6 +4694,8 @@ proc ::moderne::horloges::creer {} {
     label $f.j.champion -font font_BandeNom -foreground #d4a017 -background $fond
     label $f.j.nom -font font_BandeNom -foreground [::moderne::c texte] -background $fond
     label $f.j.elo -font font_BandeElo -foreground [::moderne::c texteDoux] -background $fond
+    # (the tooltip bound once, its text only for an estimated rating)
+    catch {::utils::tooltip::Set $f.j.elo . ; unset ::utils::tooltip::message($f.j.elo)}
     label $f.j.niveau -foreground [::moderne::c accent] -background $fond
     pack $f.j.titre $f.j.champion $f.j.nom $f.j.elo $f.j.niveau -side left -padx {0 6}
     label $f.clk -font font_PenduleDixiemes -width 8 -anchor e -padx 10 -pady 0 \
@@ -4680,7 +4757,14 @@ proc ::moderne::horloges::maj {} {
     } else {
       $f.j.nom configure -text $nom
     }
-    $f.j.elo configure -text [expr {[string is integer -strict $elo] && $elo > 0 ? $elo : {}}]
+    # (no rating in the game: Siby's estimate, "e 2500", Yosha 2026-12-01)
+    catch {unset ::utils::tooltip::message($f.j.elo)}
+    if {![string is integer -strict $elo] || $elo <= 0} {
+      set elo {}
+      catch {set elo [::moderne::gaby::eloEstime courante 0 [expr {$c eq "B" ? "white" : "black"}]]}
+      if {$elo ne {}} { set ::utils::tooltip::message($f.j.elo) [::moderne::gaby::bulleEstime] }
+    }
+    $f.j.elo configure -text $elo
     set coul [expr {$c eq "B" ? "White" : "Black"}]
     set titre {} ; set niv {} ; set src {}
     foreach {t v} [sc_game tags get Extra] {

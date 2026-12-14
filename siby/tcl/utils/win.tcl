@@ -188,7 +188,12 @@ proc ::docking::get_class {path} {
   if {![winfo exists $path]} {
     return ""
   }
-  return [lindex [bindtags $path] 1]
+  # (Siby: the widget's class itself, not its second bindtag: the key
+  # logger (moderne/clavier.tcl) puts its tag first on any widget that gets
+  # the focus, a tab group clicked was no longer a "TNotebook": left out
+  # of the saved layout, of the layout changes and of find_tbn; the game
+  # list came in a group of its own at the start, Yosha 2026-12-02)
+  return [winfo class $path]
 }
 
 ################################################################################
@@ -197,6 +202,10 @@ proc ::docking::_cleanup_tabs {srctab} {
   variable tbs
 
   # if srctab is empty, then remove it
+  # (Siby: not the group of the notation lent to the preparation's Notation
+  # tab: the notation goes back there; Yosha 2026-11-26)
+  if {[llength [$srctab tabs]]==0 && [info exists ::moderne::prepa::pretNotation]
+      && [lindex $::moderne::prepa::pretNotation 0] eq $srctab} { return }
   if {[llength [$srctab tabs]]==0} {
     destroy $srctab
     if {![info exists tbs($srctab)]} { return }
@@ -669,9 +678,13 @@ proc ::docking::fenetreDifferee {nb p script} {
   set avant [expr {[info exists ::docking::enConstruction] ? $::docking::enConstruction : 0}]
   set ::docking::enConstruction 1
   incr ::docking::placeImposee
+  set t0 [clock milliseconds]
   if {[catch {uplevel #0 $script} r] || $r == -1} {
     puts "::docking::fenetreDifferee: $script failed"
   }
+  # (which window, when slow: 4.2 s at Yosha's start, 2026-12-04)
+  set d [expr {[clock milliseconds] - $t0}]
+  if {$d >= 1000} { catch {::moderne::journal "Siby: window made after the layout in [format %.1f [expr {$d / 1000.0}]] s: $script"} }
   incr ::docking::placeImposee -1
   set ::docking::enConstruction $avant
   set ::docking::layout_dest_notebook ""
@@ -726,6 +739,8 @@ proc ::docking::add_tab {path args} {
   # Siby: the game review goes next to the notation
   if {$path in {.fdockbilanWin .fdockresultatsWin} && [winfo exists .fdockpgnWin]} {
     set dsttab [::docking::find_tbn .fdockpgnWin]
+    # (the notation in no group or lent: the group it goes back to)
+    if {$dsttab eq {}} { catch {set dsttab [lindex [::moderne::bilan::groupeNotation] 0]} }
   }
   # Siby: a window closed then reopened goes back to the tab group it was
   # last in, when that group still exists (Yosha 2026-11-01)

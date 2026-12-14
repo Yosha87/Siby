@@ -143,7 +143,16 @@ proc ::file::ExitFast {} {
 #
 #   Opens file-save dialog and creates a new database.
 
+### Siby: the game on the board stays there, still in its own database (it
+### was left in the former database, the new one's empty game shown: "all
+### the analysis in New game was gone", Yosha 2026-12-10), as when a
+### database is opened
 proc ::file::New {} {
+  if {[info commands ::moderne::onglets::enGardant] eq {}} { return [::file::NouvelleBase] }
+  ::moderne::onglets::enGardant ::file::NouvelleBase
+}
+
+proc ::file::NouvelleBase {} {
   if {[sc_base count free] == 0} {
     tk_messageBox -title Siby -type ok -icon info \
         -message [::moderne::tr "Trop de bases ouvertes : fermes-en une d'abord." "Too many databases open; close one first"]

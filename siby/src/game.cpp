@@ -5604,6 +5604,12 @@ sibyCoupLegal (Position * pos, MoveList * ml, simpleMoveT * sm)
     return NULL;
 }
 
+// Siby: where the two games meet when they start from different positions
+// (an exercise from move 21 and the whole game, Yosha 2026-12-01): the ply
+// of each game's main line from which the other one goes on (board and side
+// to move only: an exercise's FEN often has no castling rights)
+static uint sibyFusionIci = 0, sibyFusionAutre = 0;
+
 // Annotations of the other game's move src added to the move just played
 static void
 sibyFusionNotes (Game * g, moveT * dst, moveT * src)
@@ -5709,8 +5715,11 @@ Game::SibyFusionNoeud (moveT * src, uint * added)
 void
 Game::SibyFusionCiter (Game * other, const char * citation)
 {
-    MoveToPly (0);
-    moveT * m = other->FirstMove->next;
+    // (from where the games meet: SibyFusion)
+    other->MoveToPly (sibyFusionAutre);
+    MoveToPly (sibyFusionIci);
+    moveT * m = other->CurrentMove;
+    other->MoveToPly (0);
     bool joue = false;
     while (m != NULL  &&  m->marker != END_MARKER) {
         if (isNullMove (m)  ||  CurrentMove->marker == END_MARKER) { break; }
@@ -5748,23 +5757,71 @@ Game::SibyFusionCiter (Game * other, const char * citation)
     MoveToPly (0);
 }
 
+
+static void
+sibyCle (Position * p, char * cle)
+{
+    char fen [256];
+    p->PrintFEN (fen, FEN_CASTLING_EP);
+    // "board side ...": the first two fields
+    char * e = strchr (fen, ' ');
+    if (e != NULL) { e = strchr (e + 1, ' '); }
+    if (e != NULL) { *e = 0; }
+    strcpy (cle, fen);
+}
+
+// The main-line ply of game g where its position is key cle (-1: never)
+static int
+sibyPlyDe (Game * g, const char * cle)
+{
+    char c [256];
+    g->MoveToPly (0);
+    for (int ply = 0; ; ply++) {
+        sibyCle (g->GetCurrentPos(), c);
+        if (strcmp (c, cle) == 0) { return ply; }
+        if (g->MoveForward() != OK) { break; }
+    }
+    return -1;
+}
+
 errorT
 Game::SibyFusion (Game * other, uint * added)
 {
     *added = 0;
+    sibyFusionIci = sibyFusionAutre = 0;
     // Same start position (board, side to move, castling)
     char a[256], b[256];
     other->MoveToPly (0);
     MoveToPly (0);
     other->GetCurrentPos()->PrintFEN (a, FEN_CASTLING_EP);
     GetCurrentPos()->PrintFEN (b, FEN_CASTLING_EP);
-    if (strcmp (a, b) != 0) { return ERROR_InvalidFEN; }
-    // Comment before the first move
-    if (other->FirstMove->comment  &&  other->FirstMove->comment[0]
+    if (strcmp (a, b) != 0) {
+        // Otherwise the position where they meet: this game's start reached
+        // by the other one, or the other one's start reached by this one
+        char ca [256], cb [256];
+        sibyCle (other->GetCurrentPos(), ca);
+        sibyCle (GetCurrentPos(), cb);
+        int p = sibyPlyDe (other, cb);
+        if (p > 0) {
+            sibyFusionAutre = p;
+        } else {
+            MoveToPly (0);
+            int q = sibyPlyDe (this, ca);
+            if (q <= 0) { MoveToPly (0); other->MoveToPly (0); return ERROR_InvalidFEN; }
+            sibyFusionIci = q;
+        }
+    }
+    // Comment before the first move (games starting together only)
+    if (sibyFusionIci == 0  &&  sibyFusionAutre == 0
+          &&  other->FirstMove->comment  &&  other->FirstMove->comment[0]
           &&  (FirstMove->comment == NULL  ||  FirstMove->comment[0] == 0)) {
         FirstMove->comment = StrAlloc->Duplicate (other->FirstMove->comment);
     }
-    SibyFusionNoeud (other->FirstMove->next, added);
+    other->MoveToPly (sibyFusionAutre);
+    moveT * depart = other->CurrentMove;
+    MoveToPly (sibyFusionIci);
+    SibyFusionNoeud (depart, added);
     MoveToPly (0);
+    other->MoveToPly (0);
     return OK;
 }

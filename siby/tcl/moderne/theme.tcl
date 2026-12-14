@@ -912,12 +912,60 @@ proc ::moderne::redemarrer {} {
   }
   set ::moderne::relance $cmd
   bind . <Destroy> {+if {"%W" eq "." && [info exists ::moderne::relance]} {
+    set ::env(SIBY_ATTENDRE_PID) [pid]
     catch {exec {*}$::moderne::relance &}
+    unset -nocomplain ::env(SIBY_ATTENDRE_PID)
     unset ::moderne::relance
   }}
   ::file::Exit
   # (quit cancelled: no restart)
   if {[winfo exists .]} { after idle {catch {unset ::moderne::relance}} }
+}
+
+### Options, "Siby folder…" (2026-12-09): the folder of Siby's files
+### (settings on Windows, databases, Gaby, reviews) chosen; they are moved
+### at the next start (::sibyDeplacerDossier), Siby restarting now.
+proc ::moderne::dossierSiby {} {
+  set actuel [file normalize $::sibyDocsDir]
+  set d [tk_chooseDirectory -parent . -mustexist 0 -initialdir [file dirname $actuel] \
+      -title [::moderne::tr "Dossier de Siby" "Siby folder"]]
+  if {$d eq {}} { return }
+  set d [file normalize $d]
+  # (a folder named Siby taken as it is; else Siby's own folder inside it)
+  if {![string equal -nocase [file tail $d] Siby]} { set d [file join $d Siby] }
+  if {$d eq $actuel} { return }
+  # (not inside the current folder, nor the current folder inside it)
+  if {[string first "$actuel/" "$d/"] == 0 || [string first "$d/" "$actuel/"] == 0} {
+    tk_messageBox -icon error -type ok -title Siby -message [file nativename $d]
+    return
+  }
+  set r [tk_messageBox -type okcancel -icon question -title Siby -message [::moderne::tr \
+      "Déplacer les fichiers de Siby dans [file nativename $d] et redémarrer ?" \
+      "Move Siby's files to [file nativename $d] and restart?"]]
+  if {$r ne "ok"} { return }
+  if {[catch {::sibyEcrireDossier $d $actuel} err]} {
+    tk_messageBox -icon error -type ok -title Siby -message $err
+    return
+  }
+  # (restarted without the open databases: their paths change)
+  set cmd [list [info nameofexecutable]]
+  if {!$::windowsOS && [file exists $::argv0]
+      && [file normalize $::argv0] ne [file normalize [info nameofexecutable]]} {
+    lappend cmd -encoding utf-8 [file normalize $::argv0]
+  }
+  set ::moderne::relance $cmd
+  bind . <Destroy> {+if {"%W" eq "." && [info exists ::moderne::relance]} {
+    set ::env(SIBY_ATTENDRE_PID) [pid]
+    catch {exec {*}$::moderne::relance &}
+    unset -nocomplain ::env(SIBY_ATTENDRE_PID)
+    unset ::moderne::relance
+  }}
+  ::file::Exit
+  # (quit cancelled: nothing moved)
+  if {[winfo exists .]} {
+    after idle {catch {unset ::moderne::relance}}
+    catch {::sibyEcrireDossier $::sibyDocsDir}
+  }
 }
 
 ### End Siby

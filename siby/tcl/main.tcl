@@ -755,6 +755,15 @@ proc enterVar {{n {}}} {
     set n [lindex $::variationsChoix $::variationsSel]
   }
   if {[winfo exists .variations]} { catch variationsRetenir ; destroy .variations }
+  # (Siby: a choice made for another position, the board having moved
+  # meanwhile, e.g. a variation arrow of the board clicked as the game
+  # changed: nothing done, not "No such variation!", Yosha 2026-12-01
+  # looking at several games in a row)
+  if {![string is integer -strict $n] || $n < 0 || $n > [sc_var count] || ($n == 0 && [sc_pos isAt vend])} {
+    catch {::moderne::journal "Siby: variation $n asked, [sc_var count] here: nothing done"}
+    after idle {focus -force .main}
+    return
+  }
   if {$n == 0} {
     sc_move forward; updateBoard -animate
   } else  {
@@ -1494,8 +1503,12 @@ proc addMove { sq1 sq2 {animate ""}} {
     set action replace
   } else {
     ### If this move already exists, don't duplicate it
+    # (Siby: unless Ctrl is held down: the "a move already exists" window,
+    # whose "New variation" puts the same move in a variation too, as
+    # ChessBase allows; for exercises, Yosha 2026-11-20)
+    set dupliquer [expr {[info exists ::moderne::coup::avecCtrl] && $::moderne::coup::avecCtrl}]
     set move [sc_game info nextMoveUCI]
-    if { ([string compare -nocase $moveUCI $move] == 0 || \
+    if { !$dupliquer && ([string compare -nocase $moveUCI $move] == 0 || \
 	  [string compare -nocase $moveUCI_rev $move] == 0) && ! $nullmove } {
       sc_move forward
       updateBoard
@@ -1504,7 +1517,7 @@ proc addMove { sq1 sq2 {animate ""}} {
       return
     }
 
-    set varList [sc_var list UCI]
+    set varList [expr {$dupliquer ? {} : [sc_var list UCI]}]
     set i 0
     foreach { move } $varList {
 	 if { [ string compare -nocase $moveUCI $move] == 0 } {

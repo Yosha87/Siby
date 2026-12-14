@@ -37,7 +37,7 @@ proc ::moderne::onglets::occupe {} {
   }
   # (an annotation or a review in progress works on the game in memory: it
   # is stopped if the user agrees, else nothing is opened)
-  if {[info exists ::moderne::oracle::etat] && $::moderne::oracle::etat ni {idle fini {}}} {
+  if {[info exists ::moderne::oracle::etat] && $::moderne::oracle::etat ni {idle fini attente {}}} {
     set r [tk_messageBox -parent . -icon question -type yesno -default yes -title Siby -message [T \
         "La review (ou l'annotation) de la partie actuelle n'est pas finie.\n\nL'arrêter et continuer ?" \
         "The review (or annotation) of the current game is not finished.\n\nStop it and go on?"]]
@@ -714,6 +714,17 @@ proc ::moderne::reprise::proposer {} {
   variable fini
   set f [fichier]
   if {![file exists $f]} { set fini 1 ; boucle ; return }
+  # (not before Siby's window is shown, nor while something holds the hand,
+  # e.g. the import of a PGN double-clicked to start Siby: the question came
+  # in the middle of the import, under the hidden window, the import's Stop
+  # button keeping the clicks, and Siby looked frozen; Yosha 2026-11-30,
+  # after Windows shut Siby down)
+  variable attentes
+  if {![info exists attentes]} { set attentes 0 }
+  if {(![info exists ::sibyChronoFini] || ![winfo viewable .] || [grab current] ne {}) && [incr attentes] <= 600} {
+    after 500 ::moderne::reprise::proposer
+    return
+  }
   set l {}
   catch {set c [open $f] ; fconfigure $c -encoding utf-8 ; set l [read $c] ; close $c}
   # (kept aside whatever the answer: one never knows)

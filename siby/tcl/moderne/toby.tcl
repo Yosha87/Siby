@@ -100,6 +100,13 @@ proc ::moderne::toby::envoyerPrecision {n {envoi ::sendToEngine} {analyse 1}} {
   if {[aOption $n "Toby 2 Product"]} {
     set t2 Standard
     if {$analyse && $p eq "Accurate" && [info exists ::moderne::toby::t2Accurate($n)] && $::moderne::toby::t2Accurate($n)} { set t2 Accurate }
+    # (its network on the graphics card, before the product: Toby's Auto
+    # follows the product at its first load, Standard at Siby's preload, and
+    # stayed on the processor in Accurate, Yosha 2026-11-30)
+    if {$analyse} {
+      set a [appareilVoulu $n]
+      if {$a ne {}} { catch {$envoi $n "setoption name Network Device value $a"} }
+    }
     catch {$envoi $n "setoption name Toby 2 Product value $t2"}
     variable produit
     variable produitRaison
@@ -113,6 +120,27 @@ proc ::moderne::toby::envoyerPrecision {n {envoi ::sendToEngine} {analyse 1}} {
   }
   catch {$envoi $n "setoption name Precision value $p"}
 }
+### Where Toby 2's network runs in the analysis panel: as chosen in Toby's
+### options (CPU / GPU); Auto: the graphics card when there is an NVIDIA
+### one, as for the level of play ("Carte graphique par défaut", Yosha
+### 2026-11-22); {} for a Toby without the option or Auto without a card
+proc ::moderne::toby::optionUtilisateur {n nom} {
+  set v {}
+  catch {
+    foreach opt [lindex $::engines(list) $n 8] {
+      if {[string equal -nocase [lindex $opt 0] $nom]} { set v [lindex $opt 1] }
+    }
+  }
+  return $v
+}
+proc ::moderne::toby::appareilVoulu {n} {
+  if {![aOption $n "Network Device"]} { return {} }
+  set a [optionUtilisateur $n "Network Device"]
+  if {$a in {CPU GPU}} { return $a }
+  if {![catch {::moderne::ajout::nvidia} g] && $g eq "1"} { return GPU }
+  return {}
+}
+
 ### Toby 2's product for the analysis panel: Accurate where Toby 2 lists
 ### it and Siby's Precision is Accurate, else Standard ({} for another engine)
 proc ::moderne::toby::produitVoulu {n} {
@@ -213,7 +241,7 @@ proc ::moderne::toby::oublier {n} {
   variable t2Accurate
   variable produitPrepare
   variable attentePrep
-  foreach v {est bloc tableau attente ignorer reponse analyse produit produitRaison t2Accurate produitPrepare attentePrep} { catch {unset ${v}($n)} }
+  foreach v {est bloc tableau attente ignorer reponse analyse produit produitRaison t2Accurate produitPrepare attentePrep cleGo fige teteOff} { catch {unset ${v}($n)} }
   catch {.main.board.bd delete toby}
 }
 
@@ -322,6 +350,15 @@ proc ::moderne::toby::depuisPgn {} {
   }
   if {![string is integer -strict $eloB]} { set eloB 0 }
   if {![string is integer -strict $eloN]} { set eloN 0 }
+  # (a player without a rating in the game: Siby's estimate for that year,
+  # "e 2590", the historical ratings computed from Gaby; Yosha 2026-12-01)
+  set estime {}
+  foreach v {eloB eloN} coul {white black} {
+    if {[set $v] > 0} { continue }
+    set e {}
+    catch {set e [::moderne::gaby::eloEstime courante 0 $coul]}
+    if {[regexp {^e ([0-9]+)$} $e -> e]} { set $v $e ; lappend estime $coul }
+  }
   # Only one rating given: it applies to both
   if {$eloB == 0 && $eloN > 0} { set eloB $eloN }
   if {$eloN == 0 && $eloB > 0} { set eloN $eloB }
@@ -330,6 +367,10 @@ proc ::moderne::toby::depuisPgn {} {
   # 2 "Rapid", 3 "Blitz"; 40 % of Gaby's rapid and blitz games have no
   # TimeControl, Yosha 2026-11-11)
   if {$cadence eq {}} { set cadence [cadenceDrapeaux] }
+  # (neither: the game's first clocks, the longer of the two sides as its
+  # base, e.g. an Armageddon 10 min / 7 min read as classical before,
+  # Yosha 2026-11-23, Keymer - Carlsen, Norway Chess)
+  if {$cadence eq {}} { set cadence [cadenceHorloges] }
   # A game played on Lichess: its URL (8 characters) and a time control,
   # or a correspondence game ("-"); a study, an imported game or a
   # broadcast keeps FIDE ratings (their Elo read as Lichess ones and their
@@ -345,10 +386,31 @@ proc ::moderne::toby::depuisPgn {} {
     # (Chess.com: no "Classical" rating; daily games as rapid)
     set source "Chess.com [expr {$cadence eq "Blitz" ? "Blitz" : "Rapid"}]"
   } else {
+    # (over the board: FIDE's limits, see cadenceFide)
+    if {[cadenceFide $tc] ne {}} { set cadence [cadenceFide $tc] }
     if {$cadence eq {}} { set cadence Classical }
     set source FIDE
   }
-  return [dict create blanc $eloB noir $eloN source $source cadence $cadence fleches 0 bullet [estBullet $tc]]
+  return [dict create blanc $eloB noir $eloN source $source cadence $cadence fleches 0 bullet [estBullet $tc] estime $estime]
+}
+
+### Time control from the first clocks of the current game ([%clk] of the
+### first move of each side): the longer one as the base, no increment;
+### {} without clocks
+proc ::moderne::toby::cadenceHorloges {} {
+  set premiers {}
+  catch {
+    # (the first three moves only, numbered 1.0, 1.5, 2.0…: some PGNs have clocks from the second
+    # move on, Yosha 2026-11-23; later ones say little of the base)
+    foreach {num v} [sc_game values clk] {
+      if {![string is double -strict $num] || $num > 3.5} { break }
+      set s [::moderne::direct::secondes $v]
+      if {[string is double -strict $s] && $s > 0} { lappend premiers $s }
+      if {[llength $premiers] >= 2} { break }
+    }
+  }
+  if {![llength $premiers]} { return {} }
+  return [cadenceDe [expr {int(ceil([tcl::mathfunc::max {*}$premiers] / 60.0) * 60)}]]
 }
 
 ### Time control from the database's flags of the current game ({} if
@@ -376,6 +438,28 @@ proc ::moderne::toby::cadenceBilan {} {
     return [dict get $reglages($k) cadence]
   }
   return [dict get [depuisPgn] cadence]
+}
+
+### Time control by FIDE's limits (minutes per player for 60 moves = base in
+### minutes + increment in seconds): blitz up to 10, rapid above 10 and under
+### 60, classical from 60. Over-the-board games: the rule of the performance
+### tables and of Toby's development games (outils/perf, Yosha 2026-12-04);
+### 30+30 and 45+15 are classical, 10+0 blitz. {} if unreadable
+proc ::moderne::toby::cadenceFide {tc} {
+  set tc [string trim $tc]
+  if {$tc in {{} - ? *}} { return {} }
+  set periode [lindex [split $tc :] 0]
+  if {[regexp {^(\d+)/(\d+)} $periode -> coups secondes]} {
+    set base $secondes ; set inc 0
+  } elseif {[regexp {^(\d+)(?:\+(\d+(?:\.\d+)?))?$} $periode -> base inc]} {
+    if {$inc eq {}} { set inc 0 }
+  } else {
+    return {}
+  }
+  set m [expr {$base / 60.0 + $inc}]
+  if {$m <= 10} { return Blitz }
+  if {$m < 60} { return Rapid }
+  return Classical
 }
 
 ### Bullet (under 3 minutes: base + 40 × increment < 180 s): Toby has no
@@ -590,7 +674,12 @@ proc ::moderne::toby::titreCourt {} {
   set r [reglagesPartie]
   set eloB [dict get $r blanc]
   set eloN [dict get $r noir]
-  set t [expr {$eloB == $eloN ? $eloB : "$eloB–$eloN"}]
+  # (an estimated rating: "e 2590")
+  set est {}
+  if {[dict exists $r estime]} { set est [dict get $r estime] }
+  set aB [expr {"white" in $est ? "e $eloB" : $eloB}]
+  set aN [expr {"black" in $est ? "e $eloN" : $eloN}]
+  set t [expr {$aB eq $aN ? $aB : "$aB–$aN"}]
   if {!$eloB && !$eloN} { set t [T "Elo ?" "Elo ?"] }
   if {[dict get $r cadence] ne "Classical" || [dict get $r source] ne "FIDE"} {
     set cad [dict get {Classical Classique Rapid Rapide Blitz Blitz} [dict get $r cadence]]
@@ -604,8 +693,12 @@ proc ::moderne::toby::titre {} {
   set r [reglagesPartie]
   set eloB [dict get $r blanc]
   set eloN [dict get $r noir]
-  set elos [expr {$eloB || $eloN ? "$eloB vs $eloN" : [T "Elo non renseigné" "no rating"]}]
-  if {$eloB == $eloN && $eloB} { set elos $eloB }
+  set est {}
+  if {[dict exists $r estime]} { set est [dict get $r estime] }
+  set aB [expr {"white" in $est ? "e $eloB" : $eloB}]
+  set aN [expr {"black" in $est ? "e $eloN" : $eloN}]
+  set elos [expr {$eloB || $eloN ? "$aB vs $aN" : [T "Elo non renseigné" "no rating"]}]
+  if {$aB eq $aN && $eloB} { set elos $aB }
   set cad [dict get {Classical Classique Rapid Rapide Blitz Blitz} [dict get $r cadence]]
   if {![::moderne::actif] || [string match en* [::moderne::tr fr en]]} { set cad [dict get $r cadence] }
   # ("Lichess Blitz" already states the time control)
@@ -654,6 +747,26 @@ proc ::moderne::toby::prechargerLeela {n envoi} {
   {*}$envoi "setoption name Leela Preload value true"
 }
 
+### The preloaded Toby (started ahead, before its panel) loads Toby 2's
+### network at once, on the device its panel will use, and prepares
+### Accurate: Toby 2 loads them only at "isready" or at its first search,
+### the preload had no effect and the first analysis waited ~11 s, the
+### network loaded on the processor then again on the card (Yosha's
+### siby.log 2026-12-01). The panel's own options come next, the same: no
+### reload. A Toby 1.0 ignores these options. envoi: command prefix.
+proc ::moderne::toby::prechargerToby2 {n envoi} {
+  if {![estToby $n]} { return }
+  set carte 0
+  catch {set carte [expr {[::moderne::ajout::nvidia] eq "1"}]}
+  set a [optionUtilisateur $n "Network Device"]
+  if {$a ni {CPU GPU}} { set a [expr {$carte ? "GPU" : {}}] }
+  if {$a ne {}} { {*}$envoi "setoption name Network Device value $a" }
+  set produit Standard
+  if {$carte && !([info exists ::moderne::toby::precision] && $::moderne::toby::precision eq "Fast")} { set produit Accurate }
+  {*}$envoi "setoption name Toby 2 Product value $produit"
+  {*}$envoi isready
+}
+
 proc ::moderne::toby::avantGo {n} {
   variable ignorer
   variable bloc
@@ -678,6 +791,48 @@ proc ::moderne::toby::avantGo {n} {
   after 15000 [list ::moderne::toby::surveiller $n $depart]
   # (the bar keeps its value until the first block of the new position)
   afficherAttente $n
+  # (a final answer already given for this very search: shown again, the
+  # new one ignored)
+  variable cleGo
+  variable stable
+  variable fige
+  variable teteOff
+  set cleGo($n) [cleStable $n]
+  set teteOff($n) 0
+  set fige($n) 0
+  # (and only if its moves are those of the board: never another game's)
+  # (only the deepened answer is fixed: the first final one is followed by a
+  # deepened one when Deepening is on, up to 20 points apart on sharp
+  # positions, the Toby session 2026-11-30)
+  if {[info exists stable($cleGo($n))] && [dict get $stable($cleGo($n)) approfondi] &&
+      [blocDuPlateau [dict get $stable($cleGo($n)) bloc]]} {
+    set fige($n) 1
+    variable tableau
+    set tableau($n) [dict get $stable($cleGo($n)) bloc]
+    catch {etatNormal [creer $n] {}}
+    afficher $n
+    majBarre $n
+    fleches $n
+  }
+}
+
+### What a Toby answer depends on: the moves from the start to the
+### position (Siby sends them all), the settings and the product. Going
+### back to a position shows its first final answer again: Accurate (Leela
+### on the graphics card) varies a little from one search to the next, by
+### several points for close moves (Yosha 2026-11-30, Gukesh - Sindarov,
+### Rxf3 5.7 % then 9.5 %)
+### (the position itself in the key, with the game's start: games from a
+### set-up position have no moves before it, and every exercise of a PGN
+### had the same key, the first one's answer shown on all, Yosha 2026-11-30)
+proc ::moderne::toby::cleStable {n} {
+  set coups {}
+  catch {set coups [sc_game moves coord]}
+  set depart {}
+  catch {set depart [sc_game tags get FEN]}
+  set p {}
+  catch {set p [produitVoulu $n]}
+  return [list [sc_pos fen] $depart $coups [optionsVoulues $n] $p]
 }
 
 ### After "stop" has been sent for a new position
@@ -797,6 +952,18 @@ proc ::moderne::toby::ligne {n texte} {
     noter $n "! $texte"
     return 1
   }
+  # Toby 2 in Accurate answered without Leela this time (graphics card
+  # still being checked, lc0 failed): said in the panel, the answer not
+  # kept (Yosha 2026-11-30)
+  if {[regexp -nocase {Leela unavailable} $texte]} {
+    variable teteOff
+    set teteOff($n) 1
+    noter $n "! $texte"
+    catch {.analysisWin$n.toby.h.etat configure -text [T "Précis indisponible" "Accurate unavailable"]}
+    catch {pack .analysisWin$n.toby.h.etat -in .analysisWin$n.toby.h.e -side left -padx 6 -after .analysisWin$n.toby.h.titre}
+    catch {::moderne::journal "Toby: $texte"}
+    return 1
+  }
   if {![string match -nocase "toby *" $texte]} { return 0 }
   # (where Maia runs, said before readyok: the review shares the cores
   # with it, niveau::partage)
@@ -845,6 +1012,15 @@ proc ::moderne::toby::ligneToby {n texte} {
       set i [lsearch -exact $mots wdl]
       dict set bloc($n) position [dict create wdl [lrange $mots [expr {$i + 1}] [expr {$i + 3}]] es [champ $mots es -]]
     }
+    deepened {
+      # (the last final block was the deepened one: now the answer kept)
+      variable cleGo
+      variable stable
+      variable teteOff
+      if {[info exists cleGo($n)] && [info exists stable($cleGo($n))] && !([info exists teteOff($n)] && $teteOff($n))} {
+        dict set stable($cleGo($n)) approfondi 1
+      }
+    }
     others {
       # (Toby 1.0 rc2: the legal moves not listed, total probability and
       # count, after the final block; a greyed last row, Yosha 2026-11-09)
@@ -860,6 +1036,23 @@ proc ::moderne::toby::ligneToby {n texte} {
       if {![info exists bloc($n)]} { return }
       # (block of another position, received late: ignored)
       if {![blocDuPlateau $bloc($n)]} { unset bloc($n) ; return }
+      # (an answer already shown for this search: kept)
+      variable fige
+      if {[info exists fige($n)] && $fige($n)} { unset bloc($n) ; return }
+      # (a final answer, with Leela when Accurate: the one shown when the
+      # position comes back)
+      variable cleGo
+      variable teteOff
+      # (the last final block: with Deepening a second one comes, then
+      # "toby deepened"; without it the first is the answer)
+      if {[dict get $bloc($n) final] && [info exists cleGo($n)] && !([info exists teteOff($n)] && $teteOff($n))} {
+        variable stable
+        if {[array size stable] > 5000} { array unset stable }
+        set k $cleGo($n)
+        if {!([info exists stable($k)] && [dict get $stable($k) approfondi])} {
+          set stable($k) [dict create bloc $bloc($n) approfondi [expr {![aOption $n Deepening]}]]
+        }
+      }
       # The whole table is replaced by this block
       set tableau($n) $bloc($n)
       variable tTableau
@@ -1099,7 +1292,9 @@ proc ::moderne::toby::rangsTableau {v} {
   return [expr {min($v + 1, 4)}]
 }
 
-proc ::moderne::toby::ajusterHauteur {n} {
+### place 0: only the table's own layout (lines shown changed), the panel
+### keeps its height
+proc ::moderne::toby::ajusterHauteur {n {place 1}} {
   set w .analysisWin$n
   if {![winfo exists $w.toby]} { return }
   lassign [hauteurs] hh hl
@@ -1111,10 +1306,14 @@ proc ::moderne::toby::ajusterHauteur {n} {
     pack $w.toby.sb -side right -fill y
     pack $w.toby.cv -side left -fill both -expand 1
   }
-  $w.toby.cv configure -height [expr {$r == 0 ? 1 : $hh + $r * $hl + 6}]
+  # (the panel sized for the same rows whatever the moves shown)
+  set table [expr {$hh + [::moderne::moteur::rangsPanneau] * $hl + 6}]
+  $w.toby.cv configure -height [expr {$r == 0 ? 1 : $table}]
+  if {!$place} { return }
   update idletasks
   set h [expr {[winfo reqheight $w.b] + [winfo reqheight $w.toby]}]
-  catch {dict set ::moderne::moteur::hauteurMem "[::moderne::moteur::nom $n]|toby|$r" $h}
+  if {$r == 0} { incr h [expr {$table - 1}] }
+  catch {dict set ::moderne::moteur::hauteurMem "[::moderne::moteur::nom $n]|toby|[::moderne::moteur::rangsPanneau]" $h}
   catch {::moderne::docks::ajusterHauteur .fdockanalysisWin$n $h}
 }
 
@@ -1422,18 +1621,22 @@ proc ::moderne::toby::reglagesFenetre {n} {
   catch {set nv [::moderne::ajout::nvidia]}
   if {$nv} {
     ::moderne::jouer::section $f.lpr [T "Précision" "Precision"]
-    set choix [list [list Accurate [T "Précis" "Accurate"]] [list Fast [T "Rapide" "Fast"]]]
+    # (the choices named as Toby 2 names its products, Accurate and
+    # Standard; the value stays Fast, Toby 1.0's name, Yosha 2026-11-25)
+    set choix [list [list Accurate [T "Précis" "Accurate"]] [list Fast Standard]]
     if {$::moderne::toby::hybride} { lappend choix [list Hybrid [T "Hybride" "Hybrid"]] }
     ::moderne::jouer::segments $f.pr ::moderne::toby::form(precision) $choix
     pack $f.pr -side top -fill x
     # (Toby 1.0: Fast is Stockfish guided by Leela's policy, Stockfish alone
     # only when Leela is missing or fails; the Toby session, 2026-11-15)
-    set bulle [T "Précis : Leela calcule, en classique avec une carte NVIDIA. Rapide : Stockfish calcule, guidé par Leela (une évaluation par coup). Identiques en rapide et en blitz." \
-        "Accurate: Leela calculates, in Classical with an NVIDIA card. Fast: Stockfish calculates, guided by Leela (one evaluation per move). The same in Rapid and Blitz."]
+    # (Toby 2's README: Standard on any computer, Accurate with an NVIDIA
+    # card, in classical)
+    set bulle [T "Précis : avec la carte NVIDIA, en classique. Standard : sur tout ordinateur." \
+        "Accurate: with the NVIDIA card, in classical. Standard: on any computer."]
     # (Toby's own words, 2026-11-03)
     if {$::moderne::toby::hybride} {
-      append bulle "\n" [T "Hybride : les valeurs de Stockfish et la première impression de Leela sur chaque coup ; proche de Précis, presque aussi rapide que Rapide avec une carte NVIDIA. En classique seulement, sinon identique à Rapide." \
-          "Hybrid: Stockfish's values plus Leela's first impression of each move; close to Accurate, about as fast as Fast with an NVIDIA card. Classical only; elsewhere the same as Fast."]
+      append bulle "\n" [T "Hybride : les valeurs de Stockfish et la première impression de Leela sur chaque coup ; proche de Précis, presque aussi rapide que Standard avec une carte NVIDIA. En classique seulement, sinon identique à Standard." \
+          "Hybrid: Stockfish's values plus Leela's first impression of each move; close to Accurate, about as fast as Standard with an NVIDIA card. Classical only; elsewhere the same as Standard."]
     }
     catch {::utils::tooltip::Set $f.pr $bulle}
   }

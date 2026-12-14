@@ -114,9 +114,50 @@ proc ::moderne::glisser::bouger {t X Y} {
     jeton
   }
   catch {wm geometry .glisserJeton +[expr {$X + 14}]+[expr {$Y + 10}]}
+  variable dernierMouvement [clock milliseconds]
+  variable liste $t
+  surveiller
   chercherCible $t $X $Y
   return -code break
 }
+
+### A drag left unfinished (the button released elsewhere, the list redrawn,
+### Yosha 2026-11-20: "9 games → position 8" stayed on screen): ended with
+### nothing moved
+proc ::moderne::glisser::abandonner {} {
+  variable etat
+  variable cible
+  if {$etat eq {}} { return }
+  set etat {}
+  set cible {}
+  catch {destroy .glisserJeton}
+  catch effacerSurligne
+}
+### (a release that the list did not get: outside it)
+proc ::moderne::glisser::relacheAilleurs {W} {
+  variable etat
+  variable liste
+  if {$etat ne "glisse"} { return }
+  if {[info exists liste] && $W eq $liste} { return }
+  abandonner
+}
+### (every half second while dragging: the list gone, or no motion for
+### 10 s, ends it)
+proc ::moderne::glisser::surveiller {} {
+  variable etat
+  variable liste
+  variable dernierMouvement
+  variable surveillance
+  catch {after cancel $surveillance}
+  if {$etat ne "glisse"} { return }
+  if {![info exists liste] || ![winfo exists $liste] || [clock milliseconds] - $dernierMouvement > 10000} {
+    abandonner
+    return
+  }
+  set surveillance [after 500 ::moderne::glisser::surveiller]
+}
+bind all <ButtonRelease-1> {+::moderne::glisser::relacheAilleurs %W}
+bind all <Escape> {+::moderne::glisser::abandonner}
 
 ### Small label following the pointer
 proc ::moderne::glisser::jeton {} {
@@ -125,7 +166,8 @@ proc ::moderne::glisser::jeton {} {
   catch {destroy $j}
   toplevel $j -background [::moderne::c accent]
   wm overrideredirect $j 1
-  catch {wm attributes $j -topmost 1}
+  # (not -topmost: a drag left unfinished kept it over the other programs,
+  # Yosha 2026-11-20; see abandonner)
   label $j.l -background [::moderne::c accent] -foreground #ffffff -font font_Small -padx 8 -pady 3 \
       -text [texteJeux]
   pack $j.l

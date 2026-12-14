@@ -2125,7 +2125,9 @@ while {$argc > 0} {
     busyCursor .
     ::splash::add "Opening database: $startbase"
     set errMessage ""
+    catch {::sibyChrono "opening [file tail $startbase]"}
     set err [catch { ::file::Open $startbase} errMessage]
+    catch {::sibyChrono "opened [file tail $startbase] ($err)"}
     if {$err} {
       ### Above err and errMessage should be shown as dialog messages S.A.
       ### Umm... they are. ? S.A.

@@ -256,6 +256,7 @@ proc ::moderne::menubar::description {nom} {
         {old .menu.windows ::pgn::Open "Notation" "Notation"}
         {old .menu.windows ::commenteditor::Open "Commentaire" "Comment"}
         {cmd "Bibliothèque d'ouvertures" "Opening library" ::moderne::biblio::ouvrir}
+        {cmd "Positions similaires" "Similar positions" ::moderne::similaires::ouvrir}
         {old .menu.windows ::tb::Open "Tables de finales" "Tablebase"}
         {cmd "Retransmissions en direct" "Live broadcasts" ::moderne::direct::ouvrir}
         sep

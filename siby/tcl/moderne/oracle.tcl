@@ -280,9 +280,17 @@ proc ::moderne::oracle::materielDonne {i} {
       if {[llength [sc_pos movesUci]]} {
         variable noeudsPrises 0
         lassign [prises $f2 6] adv ligne
-        set piece 0
+        # (a piece given: the opponent takes more pieces (knight or more)
+        # than the mover takes, its first capture included; a rook traded
+        # then a pawn lost is no sacrifice: 28...Rgd8 of Sindarov - Gukesh
+        # got a "!", the line 29.Rxd8 Rxd8 then a pawn, Yosha 2026-11-24)
+        set solde [expr {$pris >= 3 ? -$pris : 0}]
         set k 0
-        foreach v $ligne { if {$k % 2 == 0 && $v >= 3} { set piece 1 } ; incr k }
+        foreach v $ligne {
+          if {$v >= 3} { set solde [expr {$k % 2 == 0 ? $solde + $v : $solde - $v}] }
+          incr k
+        }
+        set piece [expr {$solde > 0}]
         set perte [expr {$adv - $pris}]
         if {$perte >= 1 && $piece} { set r $perte }
       }
@@ -472,6 +480,51 @@ proc ::moderne::oracle::moteurDefaut {} {
   return [expr {$autre >= 0 ? $autre : $leela}]
 }
 
+### Is the annotation the review's (the level of play takes its values)?
+proc ::moderne::oracle::enBilan {} {
+  variable fournisseur
+  return [expr {[info exists fournisseur] && $fournisseur ne {}}]
+}
+
+### The Stockfish of Toby's folder (<Toby>/stockfish/stockfish[.exe]), the
+### one the performance tables were fitted with (outils/perf, the note's
+### recipe); {} without it
+proc ::moderne::oracle::stockfishToby {} {
+  if {[info exists ::env(SIBY_STOCKFISH_TOBY)]} {
+    return [expr {[file executable $::env(SIBY_STOCKFISH_TOBY)] ? $::env(SIBY_STOCKFISH_TOBY) : {}}]
+  }
+  foreach t [::moderne::toby::moteursToby] {
+    set e [lindex $::engines(list) [lindex $t 0]]
+    foreach d [list [file dirname [lindex $e 1]] [lindex $e 3]] {
+      foreach x {stockfish stockfish.exe} {
+        set f [file join $d stockfish $x]
+        if {[file isfile $f] && ($::tcl_platform(platform) eq "windows" || [file executable $f])} { return $f }
+      }
+    }
+  }
+  return {}
+}
+
+### The engine of the annotation, as an entry of ::engines(list): in a
+### review, the Stockfish of Toby's folder when there is one (the recipe of
+### the level of play's tables), else engine n
+proc ::moderne::oracle::entreeMoteur {n} {
+  variable mode
+  if {[enBilan] && (![info exists mode] || $mode ne "toby")} {
+    set f [stockfishToby]
+    if {$f ne {}} { return [list "Stockfish (Toby)" $f {} [file dirname $f] {} {} {} 1 {}] }
+  }
+  return [lindex $::engines(list) $n]
+}
+
+### The engine's name, as written in the review
+proc ::moderne::oracle::nomMoteur {} {
+  variable moteurE
+  if {[info exists moteurE] && $moteurE ne {}} { return [lindex $moteurE 0] }
+  set m [moteurDefaut]
+  return [expr {$m >= 0 ? [lindex $::engines(list) $m 0] : {}}]
+}
+
 proc ::moderne::oracle::tobyDefaut {} {
   set t [::moderne::toby::moteursToby]
   return [expr {[llength $t] ? [lindex $t 0 0] : -1}]
@@ -625,9 +678,14 @@ proc ::moderne::oracle::lancer {} {
   variable toby
   variable variantes
   variable etat
+  # (an annotation waiting for its game: dropped, a new one starts)
+  if {$etat eq "attente"} { set etat idle }
   if {$etat ni {idle fini}} { return }
   variable echec {}
   variable mode
+  # (the game annotated: written into it only, Yosha 2026-12-13)
+  variable clePartie [::moderne::bilan::clePartie]
+  variable annoterEnAttente 0
   # Toby alone when it is there: it gives the evaluation of the moves (Leela
   # and Maia at the players' level) and their probability
   # the engine judges the moves (Stockfish, as on Lichess);
@@ -635,7 +693,7 @@ proc ::moderne::oracle::lancer {} {
   # deep analysis searches longer
   set mode uci
   set m [moteurDefaut]
-  if {$m < 0} {
+  if {$m < 0 && [enBilan] && [stockfishToby] ne {}} { set m -1 } elseif {$m < 0} {
     echec [T "Le bilan a besoin de Stockfish." "The review needs Stockfish."]
     set r [tk_messageBox -type yesno -icon info -title Siby -message [T \
         "Le bilan a besoin de Stockfish, qui n'est pas encore installé.\n\nL'installer maintenant (Outils › Ajouter un moteur, en un clic) ?" \
@@ -690,6 +748,10 @@ proc ::moderne::oracle::lancer {} {
   array unset tdata
   variable scores
   array unset scores
+  variable scoresN
+  array unset scoresN
+  variable evalsN
+  array unset evalsN
   variable tdist
   array unset tdist
   variable sacrifices
@@ -715,7 +777,7 @@ proc ::moderne::oracle::nbProcessus {n} {
   # Toby: a few processes share the graphics card (measured on an RTX 4090:
   # 3 at once, 0.63 s per position instead of 0.91)
   if {$mode eq "toby"} { return [expr {max(1, min($nbToby, [::moderne::toby::coeurs] - 1))}] }
-  set e [lindex $::engines(list) $n]
+  set e [entreeMoteur $n]
   if {[regexp -nocase {lc0|leela} "[lindex $e 0] [file tail [lindex $e 1]]"]} { return 1 }
   set c 2
   catch {set c [exec nproc]}
@@ -744,8 +806,8 @@ proc ::moderne::oracle::taillePool {{c {}}} {
 ### Starts engine process w of the pool (k processes in all): {} or the error
 proc ::moderne::oracle::lancerProcessus {w k} {
   variable pool
-  variable moteurN
-  set e [lindex $::engines(list) $moteurN]
+  variable moteurE
+  set e $moteurE
   set ancien [pwd]
   catch {cd [lindex $e 3]}
   set ok [catch {set p [open "| [list [lindex $e 1]] [lindex $e 2][::sibyErreursMoteur]" r+]} err]
@@ -758,13 +820,15 @@ proc ::moderne::oracle::lancerProcessus {w k} {
   variable tetat ; set tetat($w) init
   variable tjob ; set tjob($w) {}
   variable tlignes ; set tlignes($w) {}
+  variable tbrut ; set tbrut($w) {}
   fileevent $p readable [list ::moderne::oracle::lirePool $w]
   envoyerA $w uci
   foreach opt [lindex $e 8] {
     lassign $opt nom val
     if {$nom in {MultiPV UCI_AnalyseMode}} { continue }
-    # several processes share the cores and the memory
-    if {$k > 1 && $nom in {Threads Hash}} { continue }
+    # several processes share the cores and the memory; in a review, one
+    # thread always (the recipe of the level's tables)
+    if {($k > 1 || [enBilan]) && $nom in {Threads Hash}} { continue }
     envoyerA $w "setoption name $nom value $val"
   }
   variable mode
@@ -778,7 +842,7 @@ proc ::moderne::oracle::lancerProcessus {w k} {
       envoyerA $w "setoption name $nom value $val"
     }
   } else {
-    if {$k > 1} {
+    if {$k > 1 || [enBilan]} {
       envoyerA $w "setoption name Threads value 1"
     }
     # (64 MB is plenty for one position's search, and the hash is
@@ -826,7 +890,7 @@ proc ::moderne::oracle::demarrerPool {n} {
     return 0
   }
   variable moteurN $n
-  set e [lindex $::engines(list) $n]
+  variable moteurE [entreeMoteur $n]
   set k [nbProcessus $n]
   set pool {}
   set enCours 0
@@ -888,7 +952,11 @@ proc ::moderne::oracle::cloudPossible {} {
   variable cloudFaits 0
   if {$mode eq "toby"} { return 0 }
   if {[info exists ::env(SIBY_SANS_CLOUD)] && $::env(SIBY_SANS_CLOUD) eq "1"} { return 0 }
-  set e [lindex $::engines(list) $moteurN]
+  # (not in a review: the level of play's tables were fitted with local
+  # values at 1M nodes, the cloud's are deeper; Yosha 2026-12-04)
+  if {[enBilan]} { return 0 }
+  variable moteurE
+  set e $moteurE
   if {[regexp -nocase {lc0|leela} "[lindex $e 0] [file tail [lindex $e 1]]"]} { return 0 }
   return 1
 }
@@ -938,7 +1006,7 @@ proc ::moderne::oracle::cloudRecu {gen i v} {
   incr cloudFaits
   # (kept for the session, as the engine's searches)
   variable memo
-  set memo([cleMemo [list eval $i]]) $lignes
+  set memo([linsert [cleMemo [list eval $i]] end cloud]) $lignes
   finiEval $i $lignes
   etat "[T "Évaluation" "Evaluation"] : [incr ::moderne::oracle::fait] / $::moderne::oracle::total"
   after idle ::moderne::oracle::distribuer
@@ -1018,23 +1086,36 @@ proc ::moderne::oracle::lirePool {w} {
       continue
     }
     if {[string match "info *" $l]} {
-      if {[regexp {score (cp|mate) (-?[0-9]+)} $l -> t v] &&
-          ![regexp {score (cp|mate) -?[0-9]+ (lower|upper)bound} $l]} {
+      if {[regexp {score (cp|mate) (-?[0-9]+)} $l -> t v]} {
         set k 1
         regexp { multipv ([0-9]+)} $l -> k
         set c {}
         regexp { pv ([a-h][1-8][a-h][1-8][qrbn]?)} $l -> c
-        dict set tlignes($w) $k [list $t $v $c]
+        # (the values for the level of play: the last line of each rank,
+        # bounds included, the recipe of the performance tables, Yosha
+        # 2026-12-05; the shown evaluations keep exact scores only)
+        variable tbrut
+        dict set tbrut($w) $k [list $t $v $c]
+        if {![regexp {score (cp|mate) -?[0-9]+ (lower|upper)bound} $l]} {
+          dict set tlignes($w) $k [list $t $v $c]
+        }
       }
     } elseif {[regexp {^bestmove (\S+)} $l -> c]} {
-      set lignes $tlignes($w)
-      if {![dict exists $lignes 1] && [regexp {^[a-h][1-8][a-h][1-8]} $c]} {
-        dict set lignes 1 [list cp 0 $c]
-      } elseif {[dict exists $lignes 1] && [lindex [dict get $lignes 1] 2] eq {} &&
-                [regexp {^[a-h][1-8][a-h][1-8]} $c]} {
-        dict set lignes 1 [lreplace [dict get $lignes 1] 2 2 $c]
+      variable tbrut
+      variable brutes
+      set brutes {}
+      foreach x {tlignes tbrut} {
+        set lignes [set ${x}($w)]
+        if {![dict exists $lignes 1] && [regexp {^[a-h][1-8][a-h][1-8]} $c]} {
+          dict set lignes 1 [list cp 0 $c]
+        } elseif {[dict exists $lignes 1] && [lindex [dict get $lignes 1] 2] eq {} &&
+                  [regexp {^[a-h][1-8][a-h][1-8]} $c]} {
+          dict set lignes 1 [lreplace [dict get $lignes 1] 2 2 $c]
+        }
+        if {$x eq "tbrut"} { set brutes $lignes } else { set exactes $lignes }
       }
-      fini $w $lignes
+      fini $w $exactes
+      set brutes {}
     }
   }
 }
@@ -1045,7 +1126,8 @@ proc ::moderne::oracle::limite {} {
   variable form
   variable moteurN
   set profond [expr {$form(precision) eq "precise"}]
-  set e [lindex $::engines(list) $moteurN]
+  variable moteurE
+  set e $moteurE
   if {[regexp -nocase {lc0|leela} "[lindex $e 0] [file tail [lindex $e 1]]"]} {
     return "nodes [expr {$profond ? 4000 : 800}]"
   }
@@ -1078,13 +1160,22 @@ proc ::moderne::oracle::distribuer {} {
     set repris {}
     foreach job $file {
       set k [cleMemo $job]
+      # (the cloud's answers kept apart: never in a review)
+      if {![info exists memo($k)] && ![enBilan] && [info exists memo([linsert $k end cloud])]} { set k [linsert $k end cloud] }
       if {[info exists memo($k)]} { lappend repris $job $memo($k) } else { lappend reste $job }
     }
     if {[llength $repris]} {
       # (the queue set first, then the answers used: what they queue, a
       # variation's next move or a mistake's variation, is kept)
       set file $reste
-      foreach {job l} $repris { traiter $job $l }
+      variable memoBrutes
+      variable brutes
+      foreach {job l} $repris {
+        set k [cleMemo $job]
+        set brutes [expr {[info exists memoBrutes($k)] ? $memoBrutes($k) : {}}]
+        traiter $job $l
+      }
+      set brutes {}
       variable memoRepris
       incr memoRepris [expr {[llength $repris] / 2}]
     }
@@ -1097,6 +1188,7 @@ proc ::moderne::oracle::distribuer {} {
     set tetat($w) occupe
     set tjob($w) $job
     set tlignes($w) {}
+    variable tbrut ; set tbrut($w) {}
     incr enCours
     lassign $job type i coups
     set fen [lindex $positions $i 0]
@@ -1147,7 +1239,9 @@ proc ::moderne::oracle::cleMemo {job} {
   variable form
   lassign $job type i coups
   set u [expr {$type eq "joue" ? [lindex $positions $i 1] : {}}]
-  return [list $type [lindex $positions $i 0] $u $coups [moteurDefaut] $form(precision)]
+  variable moteurE
+  set m [expr {[info exists moteurE] && $moteurE ne {} ? [lindex $moteurE 1] : [moteurDefaut]}]
+  return [list $type [lindex $positions $i 0] $u $coups $m $form(precision)]
 }
 
 ### A search's answer used (from the engine, or from the memory)
@@ -1182,6 +1276,9 @@ proc ::moderne::oracle::fini {w lignes} {
   if {$mode ne "toby" && $lignes ne {} && [dict exists $lignes 1]} {
     variable memo
     set memo([cleMemo $job]) $lignes
+    variable brutes
+    variable memoBrutes
+    if {[info exists brutes] && $brutes ne {}} { set memoBrutes([cleMemo $job]) $brutes }
   }
   if {$mode eq "toby"} {
     if {$type eq "eval"} {
@@ -1243,6 +1340,19 @@ proc ::moderne::oracle::finiEval {i lignes} {
     if {[lindex $l 0] eq "mate" && [lindex $l 1] == 0} { set c -10000 }
     if {[lindex $l 2] ne {}} { dict set scores($i) [lindex $l 2] [expr {$noirs ? -$c : $c}] }
   }
+  # (the level's values: the lines as the performance tables read them)
+  variable brutes
+  variable scoresN
+  variable evalsN
+  set lb [expr {[info exists brutes] && $brutes ne {} ? $brutes : $lignes}]
+  set scoresN($i) {}
+  dict for {k l} $lb {
+    set c [cpLigne $l]
+    if {[lindex $l 0] eq "mate" && [lindex $l 1] == 0} { set c -10000 }
+    if {$noirs} { set c [expr {-$c}] }
+    if {$k == 1} { set evalsN($i) $c }
+    if {[lindex $l 2] ne {}} { dict set scoresN($i) [lindex $l 2] $c }
+  }
   # (the level of play may wait for this position's values: told, as by
   # finiJoue; else, the played moves searched early, the last values came
   # from evaluations only and the level waited for ever, the review with
@@ -1262,7 +1372,11 @@ proc ::moderne::oracle::debutJoues {} {
   for {set i 0} {$i < $nb - 1} {incr i} {
     if {![dansPlage $i] || ![info exists scores($i)]} { continue }
     set u [lindex $positions $i 1]
-    if {$u ne {} && ![dict exists $scores($i) $u] && ![info exists jouesLances($i)]} { lappend file [list joue $i] }
+    # (also when only the level's reading lacks it: a rank's last line, a
+    # bound, can name another move)
+    variable scoresN
+    set manque [expr {![dict exists $scores($i) $u] || ([info exists scoresN($i)] && ![dict exists $scoresN($i) $u])}]
+    if {$u ne {} && $manque && ![info exists jouesLances($i)]} { lappend file [list joue $i] }
     # (a sacrifice: its position searched wider, 6 lines, for the value of
     # the other moves; a promotion to less than a queen: the queen's too)
     if {![catch {candidatSacrifice $i} c] && $c} { lappend file [list alt $i] }
@@ -1280,7 +1394,16 @@ proc ::moderne::oracle::finiJoue {i lignes} {
   set c [cpLigne $l1]
   if {[lindex $l1 0] eq "mate" && [lindex $l1 1] == 0} { set c -10000 }
   if {[lindex $positions $i 3] eq "black"} { set c [expr {-$c}] }
-  dict set scores($i) [lindex $positions $i 1] $c
+  if {![dict exists $scores($i) [lindex $positions $i 1]]} { dict set scores($i) [lindex $positions $i 1] $c }
+  variable brutes
+  variable scoresN
+  if {[info exists brutes] && [dict exists $brutes 1]} {
+    set l1 [dict get $brutes 1]
+    set c [cpLigne $l1]
+    if {[lindex $l1 0] eq "mate" && [lindex $l1 1] == 0} { set c -10000 }
+    if {[lindex $positions $i 3] eq "black"} { set c [expr {-$c}] }
+  }
+  if {![info exists scoresN($i)] || ![dict exists $scoresN($i) [lindex $positions $i 1]]} { dict set scoresN($i) [lindex $positions $i 1] $c }
   catch {after idle ::moderne::niveau::suivant}
 }
 
@@ -1293,7 +1416,21 @@ proc ::moderne::oracle::finiAlt {i lignes} {
     set c [cpLigne $l]
     if {[lindex $l 0] eq "mate" && [lindex $l 1] == 0} { set c -10000 }
     set u [lindex $l 2]
+    # (the move played: from its own search only, the recipe of the level's
+    # tables; this wider search may end first)
+    if {$u eq [lindex $positions $i 1]} { continue }
     if {$u ne {} && ![dict exists $scores($i) $u]} { dict set scores($i) $u [expr {$noirs ? -$c : $c}] }
+  }
+  # (the level's values, as the tables read the lines)
+  variable brutes
+  variable scoresN
+  if {[info exists brutes] && $brutes ne {}} { set lignes $brutes }
+  dict for {k l} $lignes {
+    set c [cpLigne $l]
+    if {[lindex $l 0] eq "mate" && [lindex $l 1] == 0} { set c -10000 }
+    set u [lindex $l 2]
+    if {$u eq [lindex $positions $i 1]} { continue }
+    if {$u ne {} && [info exists scoresN($i)] && ![dict exists $scoresN($i) $u]} { dict set scoresN($i) $u [expr {$noirs ? -$c : $c}] }
   }
 }
 
@@ -1907,7 +2044,9 @@ proc ::moderne::oracle::variantesTot {} {
     if {$i >= $nb - 1 || [info exists jouesLances($i)] || ![dansPlage $i] || ![info exists scores($i)]} { continue }
     set u [lindex $positions $i 1]
     set jouesLances($i) 1
-    if {$u ne {} && ![dict exists $scores($i) $u]} { set file [linsert $file 0 [list joue $i]] }
+    variable scoresN
+    set manque [expr {![dict exists $scores($i) $u] || ([info exists scoresN($i)] && ![dict exists $scoresN($i) $u])}]
+    if {$u ne {} && $manque} { set file [linsert $file 0 [list joue $i]] }
   }
   if {!$form(variantes)} { return }
   foreach k [array names evals] {
@@ -1949,8 +2088,9 @@ proc ::moderne::oracle::arreter {} {
   fermerPool
   fermerMoteur
   if {[info exists moteurN]} { ::moderne::occupation::liberer $moteurN oracle }
-  if {$etat ni {idle fini}} { etat [T "Arrêté." "Stopped."] }
+  if {$etat ni {idle fini attente}} { etat [T "Arrêté." "Stopped."] }
   set etat idle
+  variable annoterEnAttente 0
   catch {.oracleWin.f.btn.go configure -state normal}
   catch {.oracleWin.f.btn.stop configure -state disabled}
 }
@@ -2241,6 +2381,8 @@ proc ::moderne::oracle::provisoire {} {
   variable positions
   variable provisoires
   variable provAttente {}
+  # (another game shown meanwhile: nothing written into it)
+  if {![surSaPartie]} { return }
   set nb [llength $positions]
   sc_game push copy
   sc_move start
@@ -2282,7 +2424,40 @@ proc ::moderne::oracle::provisoire {} {
   }
 }
 
+### Is the game shown the one annotated (same game, same moves)?
+proc ::moderne::oracle::surSaPartie {} {
+  variable clePartie
+  variable positions
+  if {![info exists clePartie]} { return 1 }
+  if {[::moderne::bilan::clePartie] ne $clePartie} { return 0 }
+  return [expr {[llength [::moderne::bilan::coupsUci]] + 1 == [llength $positions]}]
+}
+
+### The annotation over: written into its game, or, another game being
+### shown (a broadcast game followed meanwhile, 2026-12-13: the review of a
+### game against Toby was written into Carlsen - Nepomniachtchi), when its
+### game is shown again
 proc ::moderne::oracle::annoter {} {
+  variable etat
+  variable provAttente
+  if {[info exists provAttente] && $provAttente ne {}} { after cancel $provAttente ; set provAttente {} }
+  if {[surSaPartie]} { annoterIci ; return }
+  variable annoterEnAttente 1
+  set etat attente
+  catch {::moderne::journal "Annotation: finished while another game is shown, written when the annotated game is back"}
+}
+
+### Back on the annotated game: its annotation written now
+proc ::moderne::oracle::partieRevenue {} {
+  variable etat
+  variable annoterEnAttente
+  if {![info exists etat] || $etat ne "attente" || ![info exists annoterEnAttente] || !$annoterEnAttente} { return }
+  if {![surSaPartie]} { return }
+  set annoterEnAttente 0
+  annoterIci
+}
+
+proc ::moderne::oracle::annoterIci {} {
   variable positions
   variable form
   variable etat

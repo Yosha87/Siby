@@ -21,6 +21,11 @@ namespace eval ::moderne::pgnfichier {
   array set fichier {}
   variable bak       ;# bak(b): .bak copy already made
   array set bak {}
+  variable empreinte ;# empreinte(b): {mtime size} of the file as Siby last read or wrote it
+  array set empreinte {}
+  variable refus     ;# refus(b): the changed file's empreinte whose reload was declined
+  array set refus {}
+  variable question 0 ;# a reload question is being asked
 }
 
 proc ::moderne::pgnfichier::T {fr en} { return [::moderne::tr $fr $en] }
@@ -35,6 +40,75 @@ proc ::moderne::pgnfichier::ouvert {b f} {
   if {[catch {sc_base isReadOnly unset $b}]} { return }
   set fichier($b) [file normalize $f]
   set bak($b) 0
+  noter $b
+}
+
+### The file's {mtime size}, or {} if it cannot be read
+proc ::moderne::pgnfichier::lire {f} {
+  if {[catch {list [file mtime $f] [file size $f]} e]} { return {} }
+  return $e
+}
+
+### The file of database b is as Siby last read or wrote it
+proc ::moderne::pgnfichier::noter {b} {
+  variable fichier
+  variable empreinte
+  variable refus
+  set empreinte($b) [lire $fichier($b)]
+  catch {unset refus($b)}
+}
+
+### Has another program changed the PGN file of database b?
+### (Yoshacademie's scripts, 2026-11-20)
+proc ::moderne::pgnfichier::changeDehors {b} {
+  variable fichier
+  variable empreinte
+  if {![info exists fichier($b)] || ![info exists empreinte($b)]} { return 0 }
+  set e [lire $fichier($b)]
+  if {$e eq {}} { return 0 }
+  return [expr {$e ne $empreinte($b)}]
+}
+
+### Siby back in front: a PGN file changed by another program is offered
+### for reloading, once per change
+proc ::moderne::pgnfichier::verifier {} {
+  variable fichier
+  variable refus
+  variable question
+  if {$question} { return }
+  foreach b [lsort -integer [array names fichier]] {
+    if {![toujours $b] || ![changeDehors $b]} { continue }
+    set e [lire $fichier($b)]
+    if {[info exists refus($b)] && $refus($b) eq $e} { continue }
+    set question 1
+    set r [tk_messageBox -type yesno -icon question -parent . -title Siby -message \
+        [T "« [file tail $fichier($b)] » a été modifié par un autre programme. Le recharger ?" \
+             "\"[file tail $fichier($b)]\" was changed by another program. Reload it?"]]
+    set question 0
+    if {$r eq "yes"} {
+      recharger $b
+    } else {
+      set refus($b) $e
+    }
+  }
+}
+
+### The PGN file of database b reopened as it now is on disk
+proc ::moderne::pgnfichier::recharger {b} {
+  variable fichier
+  set f $fichier($b)
+  set courante [sc_base current]
+  ::file::Close $b
+  if {[sc_base inUse $b]} { return 0 }
+  ::file::Open $f
+  # (the database the user was in stays in front)
+  if {$courante != $b && [sc_base inUse $courante]} { catch {::file::SwitchToBase $courante} }
+  return 1
+}
+
+proc ::moderne::pgnfichier::surveiller {} {
+  after cancel ::moderne::pgnfichier::verifier
+  after 300 ::moderne::pgnfichier::verifier
 }
 
 ### Is database b still the PGN file it was opened from? A database slot is
@@ -57,8 +131,12 @@ proc ::moderne::pgnfichier::toujours {b} {
 proc ::moderne::pgnfichier::ferme {b} {
   variable fichier
   variable bak
+  variable empreinte
+  variable refus
   catch {unset fichier($b)}
   catch {unset bak($b)}
+  catch {unset empreinte($b)}
+  catch {unset refus($b)}
 }
 
 ### Siby closing normally: the PGN files forgotten
@@ -82,6 +160,21 @@ proc ::moderne::pgnfichier::ecrire {b {quoi all}} {
   variable bak
   if {![toujours $b]} { return 0 }
   set f $fichier($b)
+  # changed by another program since Siby read or wrote it: never
+  # overwritten without asking
+  if {[changeDehors $b]} {
+    variable question
+    set question 1
+    set r [tk_messageBox -type yesno -icon warning -default no -parent . -title Siby -message \
+        [T "« [file tail $f] » a été modifié par un autre programme. L'écraser avec la base de Siby ?" \
+             "\"[file tail $f]\" was changed by another program. Overwrite it with Siby's database?"]]
+    set question 0
+    if {$r ne "yes"} {
+      variable refus
+      set refus($b) [lire $f]
+      return 0
+    }
+  }
   # (no .bak copy any more, Yosha 2026-11-02: the file is written to a
   # temporary file first and then replaces the original in one go, so a
   # crash while writing leaves the original intact; as ChessBase)
@@ -105,6 +198,7 @@ proc ::moderne::pgnfichier::ecrire {b {quoi all}} {
   unbusyCursor .
   if {!$code && ($n == 0 || ([file exists $tmp] && [file size $tmp] > 0))} {
     set code [catch {file rename -force $tmp $f} err]
+    if {!$code} { noter $b }
   } elseif {!$code} {
     set code 1
     set err [T "fichier temporaire vide" "empty temporary file"]
@@ -285,6 +379,8 @@ proc ::moderne::pgnfichier::installer {} {
 
 ::moderne::pgnfichier::installer
 ::moderne::pgnfichier::installerCompacter
+# (on all: end.tcl replaces the main window's own FocusIn binding)
+bind all <FocusIn> {+::moderne::pgnfichier::surveiller}
 after idle ::moderne::pgnfichier::installerCompacter
 
 ### End Siby

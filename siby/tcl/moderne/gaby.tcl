@@ -123,7 +123,33 @@ proc ::moderne::gaby::trouverFichier {} {
       return $fichier
     }
   }
+  # (the known file gone: Gaby in Siby's folder, which may have moved with
+  # it, e.g. the Documents folder moved to another disk, 2026-12-09)
+  set ici [file join $::sibyDocsDir Gaby gaby.si4]
+  if {[file exists $ici]} { set fichier $ici }
   return $fichier
+}
+
+### Estimated rating of a player without one in a game, "e 2500" (Yosha
+### 2026-12-01): Siby's historical ratings, the database's .sbc, else
+### Gaby's; empty when none. base: a database number, or "courante" (the
+### game on the board); couleur: white or black
+proc ::moderne::gaby::eloEstime {base partie couleur} {
+  variable repliPose
+  set r {}
+  catch {set f [trouverFichier] ; if {$f ne {}} { set r [file rootname $f] }}
+  if {![info exists repliPose] || $repliPose ne $r} {
+    catch {sc_nsb sbcrepli $r}
+    set repliPose $r
+  }
+  set e 0
+  catch {set e [sc_nsb eloestime $base $partie $couleur]}
+  expr {[string is integer -strict $e] && $e > 0 ? "e $e" : {}}
+}
+
+### Tooltip of an estimated rating
+proc ::moderne::gaby::bulleEstime {} {
+  T "Elo estimé (classements historiques calculés par Siby)" "Estimated rating (historical ratings computed by Siby)"
 }
 
 ### Number of the Gaby database if it is open, else -1
@@ -585,7 +611,7 @@ proc ::moderne::gaby::occupe {} {
   # (a library search in progress reads the database; a review running:
   # the database is replaced after it, not under it)
   if {[info exists ::moderne::biblio::enCours] && $::moderne::biblio::enCours} { return 1 }
-  if {[info exists ::moderne::oracle::etat] && $::moderne::oracle::etat ni {idle fini {}}} { return 1 }
+  if {[info exists ::moderne::oracle::etat] && $::moderne::oracle::etat ni {idle fini attente {}}} { return 1 }
   if {[info exists ::moderne::nsb::canal] && [array size ::moderne::nsb::canal]} {
     # (the instant library being rebuilt does not prevent appending, but
     # it reads the database: wait)

@@ -63,6 +63,7 @@ namespace eval ::moderne::niveau {
   variable plancher 1400
   variable gardeMinutes 10  ;# a Toby idle is kept loaded that long (minutes)
   variable sansReponse 0    ;# 1: this Toby does not know "toby likelihood" (older version)
+  variable refus {}         ;# why Toby refused the level of play (shown by the review), empty: silence
   variable capacites        ;# capacites(w) = Toby's "capabilities" lines (likelihood-dist...)
   array set capacites {}
   variable delai 90000      ;# ms without an answer before giving up (Maia may load first)
@@ -230,6 +231,7 @@ proc ::moderne::niveau::suivre {cle eloB eloN source cadence {rappel {}} {option
   # Yosha 2026-11-04)
   variable relances 0
   variable sansReponse 0
+  variable refus {}
   variable notes
   variable compte
   variable faits
@@ -444,6 +446,11 @@ proc ::moderne::niveau::oublier {cle} {
   array unset ::moderne::niveau::maias $cle,*
   array unset ::moderne::niveau::tobys $cle,*
   array unset ::moderne::niveau::sommes $cle,*
+  array unset ::moderne::niveau::pcoups $cle,*
+  array unset ::moderne::niveau::envoyes $cle,*
+  array unset ::moderne::niveau::redemandes $cle,*
+  array unset ::moderne::niveau::perfMemo $cle,*
+  catch {unset ::moderne::niveau::estimes($cle)}
   catch {unset ::moderne::niveau::modeJeu($cle)}
   catch {unset ::moderne::niveau::calJeu($cle)}
   catch {unset ::moderne::niveau::dejaDepart($cle)}
@@ -520,6 +527,7 @@ proc ::moderne::niveau::affiche {r {approx 0} {source {}}} {
 
 ### Text shown: "≈ 2140" (empty until enough moves)
 proc ::moderne::niveau::texte {cle cote} {
+  if {[avecPerf $cle]} { return [lindex [textesPerf [perf $cle $cote]] 0] }
   variable minCoups
   set e [estimation $cle $cote]
   if {$e eq {} || [lindex $e 2] < $minCoups} { return {} }
@@ -528,6 +536,7 @@ proc ::moderne::niveau::texte {cle cote} {
 
 ### Tooltip of the estimate
 proc ::moderne::niveau::bulle {cle cote} {
+  if {[avecPerf $cle]} { return [lindex [textesPerf [perf $cle $cote]] 1] }
   set e [estimation $cle $cote]
   if {$e eq {}} { return {} }
   lassign $e r sd n source
@@ -883,6 +892,12 @@ proc ::moderne::niveau::emprunter {} {
       # (prepared again, with isready, at the panel's next go)
       catch {unset ::moderne::toby::produitPrepare($n)}
     }
+    # (no deepening, no provisional lines: the recipe of the performance
+    # tables; the panel's own options are sent again before its next go)
+    catch {puts $p "setoption name Deepening value false"}
+    catch {puts $p "setoption name Provisional Lines value false"}
+    variable provisoires
+    set provisoires($w) 0
     catch {puts $p stop ; puts $p "setoption name Precision value Fast" ; puts $p "setoption name Mode value Prediction" ; puts $p "setoption name Stockfish Threads value 1" ; puts $p "setoption name Maia Threads value [filsMaia]" ; puts $p uci ; puts $p isready ; flush $p}
     return $w
   }
@@ -1108,12 +1123,21 @@ proc ::moderne::niveau::suivant {} {
       # without its Stockfish search), for the good moves
       variable bloc
       set bloc($w) {}
+      variable provisoires
+      set provisoires($w) [expr {$type eq "maia"}]
       foreach {o v} [list {White Rating} $elo {Black Rating} $elo Display Full MultiPV 500 \
                          {Provisional Lines} [expr {$type eq "maia" ? "true" : "false"}] Mode Prediction Precision Fast] {
         envoyer $w "setoption name $o value $v"
       }
       envoyer $w [expr {$type eq "maia" ? "go movetime 50" : "go"}]
     } else {
+      # (a Maia request left the provisional lines on: off again, the
+      # recipe of the performance tables)
+      variable provisoires
+      if {[info exists provisoires($w)] && $provisoires($w)} {
+        envoyer $w "setoption name Provisional Lines value false"
+        set provisoires($w) 0
+      }
       envoyer $w [commandeProba $w $r]
     }
     attendre $w
@@ -1262,6 +1286,11 @@ proc ::moderne::niveau::envoyerLot {w lot} {
   envoyer $w "setoption name Rating Source value $source"
   envoyer $w "setoption name Time Control value $cadence"
   envoyer $w "setoption name Review Workers value [ouvriersLot]"
+  variable provisoires
+  if {[info exists provisoires($w)] && $provisoires($w)} {
+    envoyer $w "setoption name Provisional Lines value false"
+    set provisoires($w) 0
+  }
   envoyer $w "toby batch begin"
   foreach r $lot {
     envoyer $w [lindex $r 2]
@@ -1432,7 +1461,7 @@ proc ::moderne::niveau::lancer {} {
     # (Toby 2 Product: the level's processes stay on Standard; with
     # Accurate each would put its own network and Leela on the graphics card,
     # up to 4 during a review; the level does no search, Toby 2026-11-20)
-    if {$nom in {MultiPV UCI_AnalyseMode {White Rating} {Black Rating} {Stockfish Threads} Threads Precision Mode {Toby 2 Product}}} { continue }
+    if {$nom in {MultiPV UCI_AnalyseMode {White Rating} {Black Rating} {Stockfish Threads} Threads Precision Mode {Toby 2 Product} Deepening {Provisional Lines}}} { continue }
     if {$nom eq "Network Device"} { set appareil $val ; continue }
     envoyer $w "setoption name $nom value $val"
   }
@@ -1447,6 +1476,13 @@ proc ::moderne::niveau::lancer {} {
   variable appareils
   set appareils($w) $appareil
   envoyer $w "setoption name Stockfish Threads value 1"
+  # (the recipe of the performance tables: Standard, no deepening, no
+  # provisional lines; outils/perf/NOTE_SIBY_PERFORMANCE_RATING.md)
+  # (always: Siby knows Toby's options only once it ran in a panel, and
+  # Toby 2.0's Deepening is on by default; a Toby without them ignores them)
+  envoyer $w "setoption name Toby 2 Product value Standard"
+  envoyer $w "setoption name Deepening value false"
+  envoyer $w "setoption name Provisional Lines value false"
   # (Maia's share of the cores: the environment variables above are not
   # read by Toby's package, the UCI option is)
   envoyer $w "setoption name Maia Threads value [filsMaia]"
@@ -1644,11 +1680,31 @@ proc ::moderne::niveau::lire {w} {
         foreach {r q} [lrange $mots 5 end] {
           if {[string is integer -strict $r] && [string is double -strict $q]} { lappend rs $r ; lappend ls $q }
         }
-        if {[llength $rs] >= 2} { ajouterNiveau $cle $cote $rs $ls }
+        variable redemandes
+        if {[llength $rs] >= 2 && ![info exists redemandes($cle,$ply)]} { ajouterNiveau $cle $cote $rs $ls }
+        garderCoup $cle $cote $ply $rs $ls
       }
       continue
     }
     if {[lrange $mots 0 3] ne {info string toby likelihood}} { continue }
+    # (a Toby that refuses "toby likelihood", Toby 2.2.1 without Toby 1.0:
+    # the level of play is turned off at once, rather than estimated
+    # without answers or waited for; 2026-11-21)
+    # (only that refusal: "error illegal move" or "error stopped" concern one
+    # request, which ends with its "end" line as before)
+    if {[lindex $mots 4] eq "error" && [string match -nocase "*use 'toby level'*" $l]} {
+      variable attentes
+      catch {after cancel $attentes($w)}
+      set courants($w) {}
+      catch {::moderne::journal "Siby level: $w refused toby likelihood ([string range $l 0 200]): level of play off"}
+      variable sansReponse 1
+      variable file {}
+      variable refus [T "Niveau de jeu indisponible : Toby n'a pas pu le calculer." \
+          "Level of play unavailable: Toby could not compute it."]
+      prevenir
+      after idle ::moderne::niveau::arreter
+      return
+    }
     if {[lindex $mots 4] eq "end"} {
       noterTemps $w $type
       if {$type in {compter proba}} { noterModele $cle [expr {[lindex $mots 5] eq "model" && [lindex $mots 6] ne {} ? [lindex $mots 6] : "T5"}] }
@@ -1998,7 +2054,12 @@ proc ::moderne::niveau::commandeNiveau {w r} {
       set elo [dict get $opts($cle) $o]
     }
   }
-  set c "toby level move $uci[valeursBilan $pos $uci $ply] cadence [string tolower $cadence]"
+  set v [valeursBilan $pos $uci $ply]
+  # (kept with the request: the performance rating counts only the moves
+  # sent with the review's values, the recipe of its tables)
+  variable envoyes
+  set envoyes($cle,$ply) $v
+  set c "toby level move $uci$v cadence [string tolower $cadence]"
   if {[string is integer -strict $elo] && $elo > 0} { append c " dist $elo" }
   return $c
 }
@@ -2009,9 +2070,11 @@ proc ::moderne::niveau::commandeNiveau {w r} {
 ### annotation over, or another game: sent without, Toby searches itself)
 proc ::moderne::niveau::attendValeurs {w r} {
   lassign $r cle cote pos uci source cadence ply type
-  if {$type ne "compter" || ![string match bilan:* $cle]} { return 0 }
+  if {$type ne "compter"} { return 0 }
   if {![info exists ::moderne::bilan::annotFinie] || $::moderne::bilan::annotFinie} { return 0 }
   if {![info exists ::moderne::bilan::cle] || $::moderne::bilan::cle ne $cle} { return 0 }
+  # (the annotation not started yet: its positions and range unknown)
+  if {[info exists ::moderne::bilan::annotLancee] && !$::moderne::bilan::annotLancee} { return 1 }
   variable modeJeu
   if {[info exists modeJeu($cle)] ? $modeJeu($cle) ne "level" : ![niveauServi $w]} { return 0 }
   if {![info exists ::moderne::oracle::positions]} { return 0 }
@@ -2025,7 +2088,11 @@ proc ::moderne::niveau::attendValeurs {w r} {
 ### itself) or is about another game
 proc ::moderne::niveau::valeursBilan {pos uci ply} {
   set o ::moderne::oracle
-  if {![info exists ${o}::positions] || ![info exists ${o}::evals($ply)] || ![info exists ${o}::scores($ply)]} { return {} }
+  # (evalsN, scoresN: the lines as the performance tables read them, bounds
+  # included, Yosha 2026-12-05)
+  if {![info exists ${o}::positions] || ![info exists ${o}::evalsN($ply)] || ![info exists ${o}::scoresN($ply)]} { return {} }
+  # (1M nodes, the review's: not a deeper annotation made apart)
+  if {[info exists ${o}::form(precision)] && [set ${o}::form(precision)] ne "rapide"} { return {} }
   set positions [set ${o}::positions]
   if {$ply >= [llength $positions] || [lindex $positions $ply 1] ne $uci} { return {} }
   # (the same game: the moves before ply are the annotation's)
@@ -2034,9 +2101,9 @@ proc ::moderne::niveau::valeursBilan {pos uci ply} {
   set siens {}
   for {set k 0} {$k < $ply} {incr k} { lappend siens [lindex $positions $k 1] }
   if {[join $avant] ne [join $siens]} { return {} }
-  set scores [set ${o}::scores($ply)]
+  set scores [set ${o}::scoresN($ply)]
   if {![dict exists $scores $uci]} { return {} }
-  set best [lindex [set ${o}::evals($ply)] 0]
+  set best [set ${o}::evalsN($ply)]
   set joue [dict get $scores $uci]
   if {![string is integer -strict $best] || ![string is integer -strict $joue]} { return {} }
   if {[lindex $positions $ply 3] eq "black"} { set best [expr {-$best}] ; set joue [expr {-$joue}] }
@@ -2243,6 +2310,185 @@ proc ::moderne::niveau::eaDepuisX {cal x revue} {
   return [list $e $montre [expr {$pente * $k}]]
 }
 
+
+################################################################################
+### The performance rating (perf.tcl, Yosha 2026-12-04): each move of a side
+### answered by the level head with the review's values is kept (move
+### number, Toby's curve, the two values); "Level of play" (from the two
+### players' ratings) and "Moves only" are computed from them. A move sent
+### without the review's values (Toby's own search) does not count.
+################################################################################
+
+namespace eval ::moderne::niveau {
+  variable pcoups           ;# pcoups(cle,cote,ply) = dict of the move (perf.tcl)
+  array set pcoups {}
+  variable envoyes          ;# envoyes(cle,ply) = " best <cp> played <cp>" sent, or {}
+  array set envoyes {}
+  variable perfMemo         ;# perfMemo(cle,cote) = {moves counted, ratings, result}
+  array set perfMemo {}
+}
+
+### Full-move number of ply (0 = the game's first half-move) of game cle
+proc ::moderne::niveau::numeroCoup {cle ply} {
+  variable dejaDepart
+  set d [expr {[info exists dejaDepart($cle)] ? $dejaDepart($cle) : "startpos"}]
+  if {$d eq "startpos"} { return [expr {$ply / 2 + 1}] }
+  set f [split $d]
+  set n [lindex $f 5]
+  if {![string is integer -strict $n] || $n < 1} { set n 1 }
+  set noirs [expr {[lindex $f 1] eq "b"}]
+  return [expr {$n + ($ply + $noirs) / 2}]
+}
+
+### The move ply of side cote, answered with curve (ratings rs, values ls),
+### kept when it was sent with the review's values and the curve is the
+### full one (1200 to 3000 by 50)
+proc ::moderne::niveau::garderCoup {cle cote ply rs ls} {
+  variable envoyes
+  variable pcoups
+  if {![info exists envoyes($cle,$ply)] || ![regexp {best (-?\d+) played (-?\d+)} $envoyes($cle,$ply) -> best joue]} { return }
+  set grille {}
+  for {set r 1200} {$r <= 3000} {incr r 50} { lappend grille $r }
+  if {$rs ne $grille} {
+    catch {::moderne::journal "Siby level: a curve of [llength $rs] points, not 1200 to 3000 by 50: not counted in the performance rating"}
+    return
+  }
+  set pcoups($cle,$cote,$ply) [dict create move_number [numeroCoup $cle $ply] curve $ls best_cp $best played_cp $joue]
+}
+
+### The moves kept for side cote of game cle, in the order of the game
+proc ::moderne::niveau::coupsPerf {cle cote} {
+  variable pcoups
+  set l {}
+  foreach k [array names pcoups $cle,$cote,*] { lappend l [list [lindex [split $k ,] end] $pcoups($k)] }
+  set out {}
+  foreach x [lsort -integer -index 0 $l] { lappend out [lindex $x 1] }
+  return $out
+}
+
+### The tables' time control of game cle (classical, rapid, blitz; bullet is
+### judged as blitz, as before), {} if none
+proc ::moderne::niveau::cadencePerf {cle} {
+  variable infos
+  set c Classical
+  catch {set c [lindex $infos($cle) 1]}
+  return [::moderne::perf::cadence $c]
+}
+
+### The ratings of side cote of game cle: {its own, the opponent's}, 0 for
+### an unknown one; none for an online game (Lichess, Chess.com: the
+### tables were not made with those ratings, the moves only)
+proc ::moderne::niveau::elosPerf {cle cote} {
+  variable infos
+  variable estimes
+  if {![info exists infos($cle)]} { return {0 0} }
+  lassign $infos($cle) - - eloB eloN lieu
+  if {$lieu in {lichess chesscom}} { return {0 0} }
+  foreach v {eloB eloN} { if {![string is integer -strict [set $v]] || [set $v] < 0} { set $v 0 } }
+  # (no rating in the header: Siby's estimated one, Yosha 2026-12-04)
+  if {[info exists estimes($cle)]} {
+    lassign $estimes($cle) eB eN
+    if {$eloB == 0 && $eB > 0} { set eloB $eB }
+    if {$eloN == 0 && $eN > 0} { set eloN $eN }
+  }
+  return [expr {$cote eq "B" ? [list $eloB $eloN] : [list $eloN $eloB]}]
+}
+
+### The performance rating of side cote of game cle: dict moves lo hi count
+### (+ rated sd_rated start with a rating), {} under the minimum
+proc ::moderne::niveau::perf {cle cote} {
+  variable perfMemo
+  set cad [cadencePerf $cle]
+  if {$cad eq {}} { return {} }
+  set coups [coupsPerf $cle $cote]
+  set elos [elosPerf $cle $cote]
+  set sig [list [llength $coups] $elos $cad]
+  if {[info exists perfMemo($cle,$cote)] && [lindex $perfMemo($cle,$cote) 0] eq $sig} { return [lindex $perfMemo($cle,$cote) 1] }
+  set r {}
+  catch {set r [::moderne::perf::niveau $cad [list $coups] [list $elos]]}
+  set perfMemo($cle,$cote) [list $sig $r]
+  return $r
+}
+
+### The estimated ratings ("e 2590") of game cle's players without one in
+### the header, 0 for none: the performance rating's starting point
+proc ::moderne::niveau::elosEstimes {cle eB eN} {
+  variable estimes
+  set estimes($cle) [list $eB $eN]
+}
+
+### The ratings and place of game cle set again (a game prepared during
+### play, taken by its review): 0 for an unknown rating
+proc ::moderne::niveau::elosPartie {cle eloB eloN lieu} {
+  variable infos
+  if {![info exists infos($cle)]} { return }
+  foreach v {eloB eloN} { if {![string is integer -strict [set $v]] || [set $v] < 0} { set $v 0 } }
+  set infos($cle) [lreplace $infos($cle) 2 4 $eloB $eloN $lieu]
+}
+
+### The counted moves of game cle that have no move for the performance
+### rating (sent without the review's values: Toby searched itself, during
+### a game against it) queued again; their answer is kept only for the
+### performance rating (the head's sums have them already)
+proc ::moderne::niveau::completerValeurs {cle} {
+  variable faits
+  variable dejaUcis
+  variable dejaDepart
+  variable infos
+  variable pcoups
+  variable file
+  variable total
+  variable redemandes
+  variable premierCoup
+  variable opts
+  if {![info exists faits($cle)] || ![info exists dejaUcis($cle)]} { return }
+  lassign $infos($cle) source cadence
+  set depart [expr {[info exists dejaDepart($cle)] ? $dejaDepart($cle) : "startpos"}]
+  set tous [expr {[info exists opts($cle)] && [dict exists $opts($cle) tousCoups] && [dict get $opts($cle) tousCoups]}]
+  set attente {}
+  foreach r [concat $file [enCours]] { if {[lindex $r 0] eq $cle} { lappend attente [lindex $r 6] } }
+  set n 0
+  for {set i 0} {$i < $faits($cle)} {incr i} {
+    if {$i < $premierCoup && !$tous} { continue }
+    if {$i in $attente} { continue }
+    set cote [expr {$i % 2 == 0 ? "B" : "N"}]
+    if {$depart ne "startpos" && [lindex [split $depart] 1] eq "b"} { set cote [expr {$cote eq "B" ? "N" : "B"}] }
+    if {[info exists pcoups($cle,$cote,$i)]} { continue }
+    set pos [expr {$depart eq "startpos" ? "position startpos" : "position fen $depart"}]
+    if {$i > 0} { append pos " moves [join [lrange $dejaUcis($cle) 0 [expr {$i - 1}]]]" }
+    lappend file [list $cle $cote $pos [lindex $dejaUcis($cle) $i] $source $cadence $i compter]
+    set redemandes($cle,$i) 1
+    incr total($cle)
+    incr n
+  }
+  if {$n} {
+    catch {::moderne::journal "Siby level: $n moves of $cle asked again with the review's values (performance rating)"}
+    after idle ::moderne::niveau::suivant
+  }
+}
+
+### Does game cle show the performance rating (Toby's level head)?
+proc ::moderne::niveau::avecPerf {cle} {
+  return [expr {[estNiveau $cle] && [cadencePerf $cle] ne {}}]
+}
+
+### Texts of the performance rating: {by the name, its tooltip} ("≈ 2821",
+### "Level of play ≈ 2821 ± 172"); the number with the ratings, else the
+### moves only
+proc ::moderne::niveau::textesPerf {p} {
+  if {$p eq {}} { return {{} {}} }
+  if {[dict exists $p rated]} {
+    set v [expr {round([dict get $p rated])}]
+    return [list "≈ $v" "[T "Niveau de jeu" "Level of play"] ≈ $v ± [expr {round([dict get $p sd_rated])}]"]
+  }
+  set v [expr {round([dict get $p moves])}]
+  return [list "≈ $v" "[T "Coups seuls" "Moves only"] ≈ $v ([intervallePerf $p])"]
+}
+
+proc ::moderne::niveau::intervallePerf {p} {
+  return [T "[dict get $p lo] à [dict get $p hi]" "[dict get $p lo] to [dict get $p hi]"]
+}
+
 ### End Siby
 
 ### Saves what is known of game cle (all its moves computed) in file f, to
@@ -2260,7 +2506,7 @@ proc ::moderne::niveau::sauver {cle f} {
     variable $t
     if {[info exists ${t}($cle)]} { dict set d $t [set ${t}($cle)] }
   }
-  foreach t {notes compte probas distrib maias tobys sommes} {
+  foreach t {notes compte probas distrib maias tobys sommes pcoups} {
     variable $t
     set l {}
     foreach k [array names $t $cle,*] { lappend l [string range $k [string length $cle,] end] [set ${t}($k)] }
@@ -2294,7 +2540,7 @@ proc ::moderne::niveau::charger {cle f {rappel {}}} {
   set opts($cle) [dict get $d opts]
   set total($cle) [dict get $d total]
   set rappels($cle) $rappel
-  foreach t {notes compte probas distrib maias tobys sommes} {
+  foreach t {notes compte probas distrib maias tobys sommes pcoups} {
     variable $t
     if {![dict exists $d $t]} { continue }
     foreach {k v} [dict get $d $t] { set ${t}($cle,$k) $v }

@@ -225,9 +225,27 @@ proc ::game::TruncateBegin {} {
 proc ::game::Truncate {} {
   sc_game undoPoint
 
+  # Siby: in a merged game's variation, its quotation (the comment after
+  # the variation's last move) stays at the variation's new end: it went
+  # with the moves cut (Yosha 2026-11-19)
+  set citation {}
+  if {[::moderne::actif] && [sc_var level] > 0} {
+    catch {
+      lassign [::moderne::commentaire::citationLieu] c lieu
+      if {$lieu eq "end"} { set citation $c }
+    }
+  }
   if {[catch {sc_game truncate} result]} {
     tk_messageBox -parent . -type ok -icon info -title Siby -message $result
     return
+  }
+  if {$citation ne {} && [sc_var level] > 0} {
+    catch {
+      set c [sc_pos getComment]
+      if {![::moderne::commentaire::estCitation $c]} {
+        sc_pos setComment [expr {[string trim $c] eq {} ? $citation : "$c\n$citation"}]
+      }
+    }
   }
   updateBoard -pgn
   updateTitle

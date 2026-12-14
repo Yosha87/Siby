@@ -112,6 +112,8 @@ const int MAX_BASES = 9;
 #include <string>
 #include "sibyfopen.h"
 static bool nsbServi [MAX_BASES];                    // last search served by the .sbl
+static bool socleSauve [MAX_BASES];                  // Siby: last tree search saved its filter as the basis of fast mode
+static uint socleNumero [MAX_BASES];                 // Siby: count of those bases saved (any caller): a basis changed meanwhile
 static std::vector<uint32_t> nsbMeilleures [MAX_BASES];
 const int CLIPBASE_NUM = MAX_BASES - 1;
 
@@ -8763,9 +8765,117 @@ sibySbcEloMax ()
     return m;
 }
 
-// Lines of player nom: year, classical, rapid and blitz ratings
+// Offset in the file from which the lines of names >= cle start (a line
+// boundary, at most 4 KB before the first of them)
+static long
+sibySbcDebut (const std::string & cle)
+{
+    FILE * f = sibySbc.f;
+    char ligne [1024];
+    long bas = 0, haut = sibySbc.taille;
+    while (haut - bas > 4096) {
+        long m = (bas + haut) / 2;
+        fseek (f, m, SEEK_SET);
+        if (!fgets (ligne, sizeof ligne, f) || !fgets (ligne, sizeof ligne, f)) { haut = m; continue; }
+        char * tab = strchr (ligne, '\t');
+        if (tab) { *tab = 0; }
+        if (strcmp (ligne, cle.c_str()) < 0) { bas = m; } else { haut = m; }
+    }
+    return bas;
+}
+
+// Given names of "Surname, Given names" as lower-case words without dots
+static std::vector<std::string>
+sibyPrenoms (const std::string & nom)
+{
+    std::vector<std::string> r;
+    size_t v = nom.find (',');
+    if (v == std::string::npos) { return r; }
+    std::string mot;
+    for (size_t i = v + 1; i <= nom.size(); i++) {
+        char c = i < nom.size() ? nom[i] : ' ';
+        if (c == ' ' || c == '.' || c == '-') {
+            if (!mot.empty()) { r.push_back (mot); mot.clear(); }
+        } else {
+            mot += (char) tolower ((unsigned char) c);
+        }
+    }
+    return r;
+}
+
+// The same player under another spelling of the given names: same surname,
+// each given name of one the start of the other's ("Boris V." and "Boris
+// Vasilievich", "B." and "Boris"), the shorter list a start of the longer
+static bool
+sibyPrenomsCompatibles (const std::vector<std::string> & a, const std::vector<std::string> & b)
+{
+    if (a.empty() || b.empty()) { return false; }
+    size_t n = std::min (a.size(), b.size());
+    for (size_t i = 0; i < n; i++) {
+        const std::string & x = a[i].size() <= b[i].size() ? a[i] : b[i];
+        const std::string & y = a[i].size() <= b[i].size() ? b[i] : a[i];
+        if (y.compare (0, x.size(), x) != 0) { return false; }
+    }
+    return true;
+}
+
+static const std::vector<SibySbc::Ligne> & sibySbcLignesExactes (const std::string & nom);
+
+// Lines of player nom: year, classical, rapid and blitz ratings. A name
+// absent from the file: the one player of the same surname whose given
+// names match (Gaby has "Spassky, Boris V.", a game "Spassky, Boris
+// Vasilievich": no "e 2633" under the board, Yosha 2026-12-10); among
+// several, the one with as many given names; none if still ambiguous
 static const std::vector<SibySbc::Ligne> &
 sibySbcLignes (const std::string & nom)
+{
+    const std::vector<SibySbc::Ligne> & exactes = sibySbcLignesExactes (nom);
+    if (!exactes.empty()) { return exactes; }
+    std::string cle = "~" + nom;   // (cache key of the matched spelling)
+    auto it = sibySbc.cache.find (cle);
+    if (it != sibySbc.cache.end()) { return it->second; }
+    size_t v = nom.find (',');
+    std::vector<std::string> pre = sibyPrenoms (nom);
+    if (v == std::string::npos || v == 0 || pre.empty()) { return sibySbc.cache[cle]; }
+    std::string prefixe = nom.substr (0, v + 1);
+    FILE * f = sibySbc.f;
+    char ligne [1024];
+    long bas = sibySbcDebut (prefixe);
+    fseek (f, bas, SEEK_SET);
+    if (bas > 0 && !fgets (ligne, sizeof ligne, f)) { return sibySbc.cache[cle]; }
+    std::vector<std::string> candidats;
+    std::string dernier;
+    while (fgets (ligne, sizeof ligne, f)) {
+        char * tab = strchr (ligne, '\t');
+        if (!tab) { continue; }
+        *tab = 0;
+        int c = strncmp (ligne, prefixe.c_str(), prefixe.size());
+        if (c < 0) { continue; }
+        if (c > 0) { break; }
+        if (dernier == ligne) { continue; }
+        dernier = ligne;
+        if (sibyPrenomsCompatibles (pre, sibyPrenoms (dernier))) { candidats.push_back (dernier); }
+        if (candidats.size() > 20) { break; }
+    }
+    if (candidats.size() > 1) {
+        std::vector<std::string> memes;
+        for (const std::string & c : candidats) {
+            if (sibyPrenoms (c).size() == pre.size()) { memes.push_back (c); }
+        }
+        candidats = memes;
+    }
+    // (copied before the entry is made: a full cache is cleared by the
+    // lookup, which would leave a reference to nothing)
+    std::vector<SibySbc::Ligne> lignes;
+    if (candidats.size() == 1) { lignes = sibySbcLignesExactes (candidats[0]); }
+    if (sibySbc.cache.size() > 20000) { sibySbc.cache.clear(); }
+    std::vector<SibySbc::Ligne> & res = sibySbc.cache[cle];
+    res = lignes;
+    return res;
+}
+
+static const std::vector<SibySbc::Ligne> &
+sibySbcLignesExactes (const std::string & nom)
 {
     auto it = sibySbc.cache.find (nom);
     if (it != sibySbc.cache.end()) { return it->second; }
@@ -8801,10 +8911,15 @@ sibySbcLignes (const std::string & nom)
     return res;
 }
 
+// Root of Gaby's files (sc_nsb sbcrepli): its .sbc estimates the players of
+// a database without one of its own (a game copied into the user's base:
+// no estimate, Yosha 2026-12-01)
+static std::string sibySbcRepli;
+
 static eloT
 sibyEloEstime (scidBaseT * base, const char * nom, dateT date, const char * evenement, IndexEntry * ie)
 {
-    if (!base || !base->inUse || base->memoryOnly || !nom || !nom[0] || nom[0] == '?') { return 0; }
+    if (!base || !base->inUse || !nom || !nom[0] || nom[0] == '?') { return 0; }
     int annee = (int) date_GetYear (date);
     if (annee <= 0) { return 0; }
     // time control: the event name, and Gaby's flags (2 rapid, 3 blitz,
@@ -8818,7 +8933,10 @@ sibyEloEstime (scidBaseT * base, const char * nom, dateT date, const char * even
     int cad = nsbCadence (evenement, gaby, gaby && ie->GetCustomFlag (2), gaby && ie->GetCustomFlag (3),
                           gaby && ie->GetCustomFlag (4), gaby && ie->GetCustomFlag (5));
     if (cad < 0) { return 0; }
-    if (!sibySbcOuvrir (base->fileName)) { return 0; }
+    std::string racine = base->memoryOnly ? std::string() : std::string (base->fileName);
+    struct stat st;
+    if (racine.empty() || SIBY_STAT ((racine + ".sbc").c_str(), &st) != 0) { racine = sibySbcRepli; }
+    if (racine.empty() || !sibySbcOuvrir (racine.c_str())) { return 0; }
     return (eloT) sbcEstimer (sibySbcLignes (nom), annee, cad);
 }
 
@@ -8971,7 +9089,7 @@ sc_game_info (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
         eloEstimated = true;
     }
     if (elo != 0) {
-        sprintf (temp, " <gray>(%u%s)</gray>", elo, eloEstimated ? "*" : "");
+        sprintf (temp, " <gray>(%s%u)</gray>", eloEstimated ? "e " : "", elo);
         Tcl_AppendResult (ti, temp, NULL);
     }
 
@@ -8990,7 +9108,7 @@ sc_game_info (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
         eloEstimated = true;
     }
     if (elo != 0) {
-        sprintf (temp, " <gray>(%u%s)</gray>", elo, eloEstimated ? "*" : "");
+        sprintf (temp, " <gray>(%s%u)</gray>", eloEstimated ? "e " : "", elo);
         Tcl_AppendResult (ti, temp, NULL);
     }
 
@@ -16710,6 +16828,55 @@ sc_nsb_tamponner (Tcl_Interp * ti, scidBaseT * base)
 int
 sc_nsb (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
 {
+    // Siby: sc_nsb servi <base>: 1 if the last tree search of that database
+    // was answered by its instant library (no search: no basis for the
+    // fast mode of the next ones)
+    if (argc == 3 && strcmp (argv[1], "servi") == 0) {
+        int baseNum = strGetInteger (argv[2]);
+        if (baseNum < 1 || baseNum > MAX_BASES) { return errorResult (ti, "sc_nsb: invalid database"); }
+        return setBoolResult (ti, nsbServi[baseNum - 1]);
+    }
+    // sc_nsb socle <base>: "saved count": saved 1 if the last tree search of
+    // that database saved its filter as the basis of the fast mode (a
+    // complete, unfiltered answer: a search or the cache), at the board's
+    // position; count: bases saved so far (by any caller: the Tree window
+    // too), to know that the basis is still the one noted
+    if (argc == 3 && strcmp (argv[1], "socle") == 0) {
+        int baseNum = strGetInteger (argv[2]);
+        if (baseNum < 1 || baseNum > MAX_BASES) { return errorResult (ti, "sc_nsb: invalid database"); }
+        char t [40];
+        sprintf (t, "%d %u", socleSauve[baseNum - 1] ? 1 : 0, socleNumero[baseNum - 1]);
+        Tcl_SetResult (ti, t, TCL_VOLATILE);
+        return TCL_OK;
+    }
+    // sc_nsb sbcrepli <root>: Gaby's files, whose .sbc estimates the players
+    // of a database without one (empty: none)
+    if (argc == 3 && strcmp (argv[1], "sbcrepli") == 0) {
+        sibySbcRepli = argv[2];
+        return TCL_OK;
+    }
+    // sc_nsb eloestime <base|courante> <game> <white|black>: the estimated
+    // rating of that player in that game (0: none); "courante": the game on
+    // the board (its game number ignored)
+    if (argc == 5 && strcmp (argv[1], "eloestime") == 0) {
+        bool blanc = (argv[4][0] == 'w');
+        if (strcmp (argv[2], "courante") == 0) {
+            IndexEntry * ie = (db->gameNumber >= 0 && (uint) db->gameNumber < db->numGames)
+                ? db->idx->FetchEntry (db->gameNumber) : NULL;
+            return setUintResult (ti, sibyEloEstime (db, blanc ? db->game->GetWhiteStr() : db->game->GetBlackStr(),
+                                                     db->game->GetDate(), db->game->GetEventStr(), ie));
+        }
+        int baseNum = strGetInteger (argv[2]);
+        if (baseNum < 1 || baseNum > MAX_BASES || !dbList[baseNum - 1].inUse) {
+            return errorResult (ti, "sc_nsb: invalid database");
+        }
+        scidBaseT * b = &dbList[baseNum - 1];
+        int g = strGetInteger (argv[3]);
+        if (g < 1 || (uint) g > b->numGames) { return setUintResult (ti, 0); }
+        IndexEntry * ie = b->idx->FetchEntry (g - 1);
+        const char * nom = b->nb->GetName (NAME_PLAYER, blanc ? ie->GetWhite() : ie->GetBlack());
+        return setUintResult (ti, sibyEloEstime (b, nom, ie->GetDate(), b->nb->GetName (NAME_EVENT, ie->GetEvent()), ie));
+    }
     if (argc == 3 && strcmp (argv[1], "tamponner") == 0) {
         int baseNum = strGetInteger (argv[2]);
         if (baseNum < 1 || baseNum > MAX_BASES || !dbList[baseNum - 1].inUse) {
@@ -17529,6 +17696,7 @@ sc_tree_search (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
     // Siby: precomputed opening library (.sbl), without filter or "adjust" mode
     bool depuisNsb = false;
     nsbServi[base - dbList] = false;
+    socleSauve[base - dbList] = false;
     if (utiliserNsb && !filtreNsb && !adjustMode) {
         if (nsbRemplirArbre (base, db->game->GetCurrentPos(), exclMask != 0, cadNsb)) {
             depuisNsb = true;
@@ -17569,8 +17737,13 @@ sc_tree_search (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
 	base->treeFilter->isValidOldDataTree = false;
     }
 
-    if ( foundInCache && fastMode && !depuisNsb ) {
+    // (Siby: a position found in the cache is a complete answer, the basis
+    // of the next fast searches whatever the mode of this one; never a
+    // filtered tree)
+    if ( foundInCache && !depuisNsb && !filtre ) {
 	base->treeFilter->saveFilterForFastMode (db->game->GetCurrentPly());
+	socleSauve[base - dbList] = true;
+	socleNumero[base - dbList]++;
     }
 
     if (!foundInCache) {
@@ -17587,6 +17760,10 @@ sc_tree_search (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
     	skipcount = 0;
     	uint updateStart = 5000;  // Update progress bar every 5000 games
     	uint update = 1;
+    	// Siby: and at most every 40 ms: each update redraws Siby, 2,160
+    	// times per search of Gaby (10.8 million games), fast mode included
+    	Timer sibyDerniere;
+    	bool sibyPremiere = true;
 
     	// 3. Set up the stored line code matches
     	StoredLine stored_line(pos);
@@ -17601,8 +17778,11 @@ sc_tree_search (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
 	    }
 	    if (showProgress) {
 		    update--;
+		    if (update == 0 && !sibyPremiere && sibyDerniere.MilliSecs() < 40) { update = updateStart; }
 		    if (update == 0) {
 			    update = updateStart;
+			    sibyPremiere = false;
+			    sibyDerniere.Reset();
 			    // updateProgressBar does a full update here to keep UI responsive
 			    updateProgressBar (ti, i, base->numGames);
 			    if (interruptedProgress()) {
@@ -17805,11 +17985,13 @@ sc_tree_search (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
     	    base->treeCache->Add   (db->game->GetCurrentPos(), tree, base->treeFilter);
     	    base->backupCache->Add (db->game->GetCurrentPos(), tree, base->treeFilter);
             base->treeFilter->saveFilterForFastMode(db->game->GetCurrentPly());
+            socleSauve[base - dbList] = true;
+            socleNumero[base - dbList]++;
     	}
     }
     // Siby: an Elo-filtered search must not serve as a basis
     // for the fast mode of the following searches (Tree window)
-    if (filtre) { base->treeFilter->isValidOldDataTree = false; }
+    if (filtre) { base->treeFilter->isValidOldDataTree = false; socleSauve[base - dbList] = false; }
 
     if (showProgress) {
         updateProgressBar (ti, 1, 1, true);
@@ -18681,13 +18863,176 @@ sc_search_partial (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
     return TCL_OK;
 }
 
+
+//~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+// sc_search similaire <base> <type P|F|M> <max> <minAvgElo>  (Siby)
+//    Games of database <base> reaching a position like the current one:
+//    same pawns (P), same pawn files (F) or same material (M), with the
+//    same pieces in every case. The base's filter is NOT touched (the game
+//    list keeps its own). Returns {total white draw black ms matches},
+//    matches being the <max> closest: {gnum ply distance white welo black
+//    belo result year event fen next pawns}: pawns, the pawns of the
+//    position not on their square; distance, the pieces that differ (1,
+//    kings 1.5, the side to move 0.5). Sorted in tiers (the same pawns, 1
+//    or 2 moved, more), then by a note mixing closeness and rating (below).
+int
+sc_search_similaire (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
+{
+    if (argc != 6) {
+        return errorResult (ti, "Usage: sc_search similaire <base> <P|F|M> <max> <minAvgElo>");
+    }
+    int baseNum = strGetInteger (argv[2]);
+    if (baseNum < 1 || baseNum > MAX_BASES || ! dbList[baseNum - 1].inUse) {
+        return errorResult (ti, "sc_search similaire: no such database");
+    }
+    gameExactMatchT type = GAME_EXACT_MATCH_Fyles;
+    if (argv[3][0] == 'P') { type = GAME_EXACT_MATCH_Pawns; }
+    if (argv[3][0] == 'M') { type = GAME_EXACT_MATCH_Material; }
+    uint maxN = strGetUnsigned (argv[4]);
+    uint minElo = strGetUnsigned (argv[5]);
+
+    Position target;
+    target.CopyFrom (db->game->GetCurrentPos());
+    matSigT msig = matsig_Make (target.GetMaterial());
+    pieceT * tb = target.GetBoard();
+
+    scidBaseT * b = &(dbList[baseNum - 1]);
+    Game * g = new Game;
+    ByteBuffer * buf = new ByteBuffer;
+    buf->SetBufferSize (BBUF_SIZE);
+    Timer timer;
+
+    struct Res { uint gnum; uint ply; uint pions; double dist; uint elo; double note; std::string fen, next; };
+    // (tier: the same pawns, 1 or 2 moved, more; inside a tier the note:
+    // 2 per pawn moved, 1 per piece elsewhere, minus 1 per 100 points of
+    // rating above 2300, the rating lowered by 2 points a year of age, at
+    // most 100, 2000 when unknown; Yosha's coefficients, 2026-11-24)
+    time_t maintenant = time (NULL);
+    uint anneeCourante = 1900 + localtime (&maintenant)->tm_year;
+    auto palier = [](uint p) { return p == 0 ? 0 : (p <= 2 ? 1 : 2); };
+    auto avant = [&palier](const Res & x, const Res & y) {
+        int px = palier (x.pions), py = palier (y.pions);
+        if (px != py) { return px < py; }
+        if (x.note != y.note) { return x.note < y.note; }
+        return x.elo > y.elo; };
+    std::vector<Res> res;
+    uint total = 0, nW = 0, nD = 0, nB = 0;
+    for (uint gnum = 0; gnum < b->numGames; gnum++) {
+        IndexEntry * ie = b->idx->FetchEntry (gnum);
+        if (ie->GetLength() == 0 || ie->GetStartFlag()) { continue; }
+        uint we = ie->GetWhiteElo(), be = ie->GetBlackElo();
+        uint avg = (we && be) ? (we + be) / 2 : (we ? we : be);
+        if (minElo > 0 && avg < minElo) { continue; }
+        if (!matsig_isReachable (msig, ie->GetFinalMatSig(),
+                                 ie->GetPromotionsFlag(), ie->GetUnderPromoFlag())) { continue; }
+        if (b->gfile->ReadGame (buf, ie->GetOffset(), ie->GetLength()) != OK) { continue; }
+        simpleMoveT sm;
+        if (! g->ExactMatch (&target, buf, &sm, type)) { continue; }
+        total++;
+        resultT r = ie->GetResult();
+        if (r == RESULT_White) { nW++; } else if (r == RESULT_Black) { nB++; } else if (r == RESULT_Draw) { nD++; }
+        // the closest position of the game, not only the first one that
+        // matches: the whole game decoded, every ply with the same pieces
+        // (and pawns as asked) measured
+        buf->BackToStart();
+        Res e; e.gnum = gnum; e.ply = g->GetCurrentPly(); e.pions = 99; e.dist = 1e9; e.elo = avg;
+        if (g->Decode (buf, GAME_DECODE_NONE) != OK) { continue; }
+        g->MoveToPly (0);
+        uint meilleur = 0;
+        for (uint ply = 0; ; ply++) {
+            Position * mp = g->GetCurrentPos();
+            bool memes = (matsig_Make (mp->GetMaterial()) == msig);
+            pieceT * mb = mp->GetBoard();
+            if (memes && type != GAME_EXACT_MATCH_Material) {
+                uint wf[8] = {0}, bf[8] = {0}, wt[8] = {0}, bt[8] = {0};
+                for (squareT sq = A1; sq <= H8; sq++) {
+                    if (mb[sq] == WP) { wf[square_Fyle(sq)]++; } else if (mb[sq] == BP) { bf[square_Fyle(sq)]++; }
+                    if (tb[sq] == WP) { wt[square_Fyle(sq)]++; } else if (tb[sq] == BP) { bt[square_Fyle(sq)]++; }
+                    if (type == GAME_EXACT_MATCH_Pawns && (tb[sq] == WP || tb[sq] == BP || mb[sq] == WP || mb[sq] == BP) && tb[sq] != mb[sq]) { memes = false; }
+                }
+                for (int f = 0; f < 8; f++) { if (wf[f] != wt[f] || bf[f] != bt[f]) { memes = false; } }
+            }
+            if (memes) {
+                // (pions: pawns of the position not on their square; d: the
+                // pieces that differ, kings 1.5, others 1, the side to move 0.5)
+                uint pions = 0;
+                double d = (mp->GetToMove() == target.GetToMove()) ? 0.0 : 0.5;
+                for (squareT sq = A1; sq <= H8; sq++) {
+                    if (tb[sq] == mb[sq]) { continue; }
+                    if (piece_Type (tb[sq]) == PAWN) { pions++; }
+                    for (int k = 0; k < 2; k++) {
+                        pieceT x = k ? mb[sq] : tb[sq];
+                        if (x == EMPTY) { continue; }
+                        pieceT t = piece_Type (x);
+                        if (t == PAWN) { continue; }
+                        d += (t == KING) ? 1.5 : 1.0;
+                    }
+                }
+                if (pions < e.pions || (pions == e.pions && d < e.dist)) {
+                    e.pions = pions; e.dist = d; meilleur = ply;
+                    char tmp[200];
+                    mp->PrintFEN (tmp, FEN_ALL_FIELDS); e.fen = tmp;
+                    // (the move played from here)
+                    char san[20]; san[0] = 0;
+                    g->GetSAN (san);
+                    e.next = san;
+                }
+            }
+            if (g->MoveForward() != OK) { break; }
+        }
+        e.ply = meilleur;
+        if (e.dist >= 1e9) { continue; }
+        {
+            double elo = avg ? (double) avg : 2000.0;
+            uint an = ie->GetYear();
+            if (an > 0 && an < anneeCourante) { elo -= std::min (100.0, 2.0 * (anneeCourante - an)); }
+            e.note = 2.0 * e.pions + e.dist - (elo - 2300.0) / 100.0;
+        }
+        res.push_back (e);
+        // (keep the list small: the 4 * max closest so far)
+        if (res.size() > 8 * (size_t) maxN + 64) {
+            std::sort (res.begin(), res.end(), avant);
+            res.resize (4 * maxN);
+        }
+    }
+    std::sort (res.begin(), res.end(), avant);
+    if (res.size() > maxN) { res.resize (maxN); }
+
+    char tmp[64];
+    sprintf (tmp, "%u %u %u %u %d", total, nW, nD, nB, timer.MilliSecs());
+    Tcl_AppendResult (ti, tmp, " {", NULL);
+    for (size_t i = 0; i < res.size(); i++) {
+        IndexEntry * ie = b->idx->FetchEntry (res[i].gnum);
+        Tcl_DString ds; Tcl_DStringInit (&ds);
+        sprintf (tmp, "%u", res[i].gnum + 1); Tcl_DStringAppendElement (&ds, tmp);
+        sprintf (tmp, "%u", res[i].ply); Tcl_DStringAppendElement (&ds, tmp);
+        sprintf (tmp, "%.1f", res[i].dist); Tcl_DStringAppendElement (&ds, tmp);
+        Tcl_DStringAppendElement (&ds, ie->GetWhiteName (b->nb));
+        sprintf (tmp, "%u", ie->GetWhiteElo()); Tcl_DStringAppendElement (&ds, tmp);
+        Tcl_DStringAppendElement (&ds, ie->GetBlackName (b->nb));
+        sprintf (tmp, "%u", ie->GetBlackElo()); Tcl_DStringAppendElement (&ds, tmp);
+        Tcl_DStringAppendElement (&ds, RESULT_STR[ie->GetResult()]);
+        sprintf (tmp, "%u", ie->GetYear()); Tcl_DStringAppendElement (&ds, tmp);
+        Tcl_DStringAppendElement (&ds, ie->GetEventName (b->nb));
+        Tcl_DStringAppendElement (&ds, res[i].fen.c_str());
+        Tcl_DStringAppendElement (&ds, res[i].next.c_str());
+        sprintf (tmp, "%u", res[i].pions); Tcl_DStringAppendElement (&ds, tmp);
+        Tcl_AppendResult (ti, " {", Tcl_DStringValue (&ds), "}", NULL);
+        Tcl_DStringFree (&ds);
+    }
+    Tcl_AppendResult (ti, " }", NULL);
+    delete buf;
+    delete g;
+    return TCL_OK;
+}
+
 int
 sc_search (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
 {
     static const char * options [] = {
-        "board", "moves", "cql", "header", "material", "partial", "accel", "results", "resultstats", NULL
+        "board", "moves", "cql", "header", "material", "partial", "accel", "results", "resultstats", "similaire", NULL
     };
-    enum { OPT_BOARD, OPT_MOVES, OPT_CQL, OPT_HEADER, OPT_MATERIAL, OPT_PARTIAL, OPT_ACCEL, OPT_RESULTS, OPT_RESULTSTATS };
+    enum { OPT_BOARD, OPT_MOVES, OPT_CQL, OPT_HEADER, OPT_MATERIAL, OPT_PARTIAL, OPT_ACCEL, OPT_RESULTS, OPT_RESULTSTATS, OPT_SIMILAIRE };
 
     int index = -1;
     if (argc > 1) { index = strUniqueMatch (argv[1], options); }
@@ -18730,6 +19075,9 @@ sc_search (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
     case OPT_PARTIAL:   // Siby
 	ret = sc_search_partial (cd, ti, argc, argv);
 	break;
+
+    case OPT_SIMILAIRE:   // Siby: does not touch the filter
+	return sc_search_similaire (cd, ti, argc, argv);
 
     default:
         return InvalidCommand (ti, "sc_search", options);

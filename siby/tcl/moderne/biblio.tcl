@@ -45,6 +45,11 @@ namespace eval ::moderne::biblio {
   variable cleArbre        ;# cleArbre(base): position of SCID's tree state
   array set cleArbre {}
   variable progres {}      ;# canvas of the progress bar
+  variable discret 0       ;# the search runs without the line or "searching…"
+  variable dernier         ;# dernier(base): {key total lines} of its last search
+  array set dernier {}
+  variable seule           ;# seule(base): the position had a single game
+  array set seule {}       ;# {file count positionKey opts game rowValues}
   variable positionEnCours {} ;# position of the running search
 }
 
@@ -69,7 +74,8 @@ proc ::moderne::biblio::memoriser {k v} {
 ### keep the interface responsive during a long search)
 proc ::moderne::biblio::canevasProgres {} {
   variable w
-  if {[winfo exists $w.prog]} { return $w.prog }
+  variable discret
+  if {!$discret && [winfo exists $w.prog]} { return $w.prog }
   if {![winfo exists .moderneProgres]} {
     canvas .moderneProgres -width 100 -height 2
     .moderneProgres create rectangle 0 0 0 0 -tags bar
@@ -153,9 +159,22 @@ proc ::moderne::biblio::cle {plateau} {
 ### position. Returns {total lines}, each line being
 ### {sanEnglish sanDisplayed n pct score draws elo perf latest}.
 proc ::moderne::biblio::statsIci {baseRef eloMin {depuis {}} {cadence {}}} {
+  if {!$baseRef || ![sc_base inUse $baseRef]} { return {0 {}} }
+  set opts [optsIci $baseRef $eloMin $depuis $cadence]
+  set drapeau [expr {[lsearch -exact $opts -flag] >= 0}]
+  set r [chercherIci $baseRef $opts]
+  # With a filter, the tree state shared with the Tree window is that
+  # of a filtered search: it is recomputed if that window is open.
+  if {($eloMin > 0 || [llength $opts] > 2 || $drapeau) && [winfo exists .treeWin$baseRef]} {
+    after idle [list ::tree::refresh $baseRef]
+  }
+  return $r
+}
+
+### The search options of statsIci
+proc ::moderne::biblio::optsIci {baseRef eloMin depuis cadence} {
   variable noteFiltre
   set noteFiltre {}
-  if {!$baseRef || ![sc_base inUse $baseRef]} { return {0 {}} }
   if {![string is integer -strict $eloMin] || $eloMin < 0} { set eloMin 0 }
   set opts [list -minelo $eloMin]
   if {[string is integer -strict $depuis] && $depuis > 0} { lappend opts -since $depuis }
@@ -168,12 +187,82 @@ proc ::moderne::biblio::statsIci {baseRef eloMin {depuis {}} {cadence {}}} {
     set drapeau 0
     set noteFiltre [T "cadence ignorée : cette base n'a pas les drapeaux de cadence" "time control ignored: no time-control flags in this base"]
   }
-  set r [chercherIci $baseRef [concat $opts [expr {$drapeau ? [list -flag $drapeau] : {}}]]]
-  # With a filter, the tree state shared with the Tree window is that
-  # of a filtered search: it is recomputed if that window is open.
-  if {($eloMin > 0 || [llength $opts] > 2 || $drapeau) && [winfo exists .treeWin$baseRef]} {
-    after idle [list ::tree::refresh $baseRef]
+  return [concat $opts [expr {$drapeau ? [list -flag $drapeau] : {}}]]
+}
+
+################################################################################
+### Following the only game of a position (Yosha 2026-12-13): the position
+### before had a single game in the reference database and the board is now
+### further along that game. Its move and the game show at once, and the
+### search runs without the line or "searching…" (another game may come by
+### transposition): no more "searching…" at every move of a game that is
+### alone in the library.
+################################################################################
+
+### {ref game rowValues} foreseen for database b and the board, or {}
+proc ::moderne::biblio::previsionIci {b eloMin {depuis {}} {cadence {}}} {
+  variable seule
+  variable cache
+  if {!$b || ![info exists seule($b)]} { return {} }
+  lassign $seule($b) fichier nb avant opts g valeurs
+  set ici [cle [sc_pos board]]
+  if {$ici eq $avant} { return {} }
+  if {[catch {
+    if {$fichier ne [sc_base filename $b] || $nb != [sc_base numGames $b]} { return {} }
+  }]} { return {} }
+  variable noteFiltre
+  set noteAvant [expr {[info exists noteFiltre] ? $noteFiltre : {}}]
+  set o [optsIci $b $eloMin $depuis $cadence]
+  set noteFiltre $noteAvant
+  if {$o ne $opts} { return {} }
+  # (the single move line of the position before: its result, draws and date
+  # are the game's, the move is the game's next one from the board)
+  set k "$b|$fichier|$nb|$avant|$opts"
+  variable dernier
+  if {[info exists dernier($b)] && [lindex $dernier($b) 0] eq $k} {
+    lassign $dernier($b) - total lignes
+  } elseif {[dict exists $cache $k]} {
+    lassign [dict get $cache $k] total lignes
+  } else {
+    return {}
   }
+  if {$total != 1 || [llength $lignes] != 1} { return {} }
+  set courante [sc_base current]
+  if {$courante != $b} { sc_base switch $b }
+  if {[catch {sc_game boards $g} positions]} { set positions {} }
+  if {$courante != $b} { sc_base switch $courante }
+  set iAvant -1
+  set suivant {}
+  set i 0
+  foreach p $positions {
+    set kp [cle [lindex $p 1]]
+    if {$iAvant < 0} {
+      if {$kp eq $avant} { set iAvant $i }
+    } elseif {$kp eq $ici} {
+      set suivant [lindex $positions [expr {$i + 1}] 0]
+      break
+    }
+    incr i
+  }
+  if {$suivant eq {}} { return {} }
+  set l [lreplace [lindex $lignes 0] 0 1 $suivant [::trans $suivant]]
+  return [list [list 1 [list $l]] $g $valeurs]
+}
+
+### The game foreseen, alone in the list of best games t
+proc ::moderne::biblio::remplirSeule {t g valeurs} {
+  $t delete [$t children {}]
+  catch {$t insert {} end -id g$g -values $valeurs}
+  ::moderne::zebrer $t
+}
+
+### Search run without the line or "searching…"
+proc ::moderne::biblio::statsDiscretes {args} {
+  variable discret
+  set discret 1
+  set code [catch {statsIci {*}$args} r]
+  set discret 0
+  if {$code} { return -code error $r }
   return $r
 }
 
@@ -201,6 +290,79 @@ proc ::moderne::biblio::aDrapeaux {b} {
 ### Tree search in the main board's position; returns
 ### {total lines}, each line being
 ### {sanEnglish sanDisplayed n pct score draws elo perf latest}
+### Fast mode along a game (Yosha 2026-12-01: scrolling a game, about a
+### second per move on Gaby): SCID's tree reads again only the games of the
+### last complete search when the board went forward from that position on
+### the same line (0.27 ms a move instead of 18.7 on 360,000 games); the
+### games reaching the position by another order of moves (transpositions)
+### come with a complete search a moment later. Only from a complete,
+### unfiltered search of this database whose position lies on the board's
+### line: otherwise SCID would filter on another line's games.
+namespace eval ::moderne::biblio {
+  variable rapide 1          ;# fast mode on
+  variable socle             ;# socle(b) = {file games ply boardKey}: last complete search
+  array set socle {}
+  variable aCompleter {}     ;# {base opts key}: a fast answer to complete
+}
+
+### The board's line goes through the position of base b's last complete
+### search (same database, at that ply on the way back from the board)
+proc ::moderne::biblio::surLaLigne {b} {
+  variable socle
+  if {![info exists socle($b)]} { return 0 }
+  lassign $socle($b) fichier n ply plateau numero
+  if {$fichier ne [sc_base filename $b] || $n != [sc_base numGames $b]} { return 0 }
+  # (SCID's basis changed since, by another search: the Tree window...)
+  set maintenant {}
+  catch {set maintenant [lindex [sc_nsb socle $b] 1]}
+  if {$maintenant ne $numero} { return 0 }
+  set ici [sc_pos location]
+  if {$ply >= $ici} { return 0 }
+  set ok 0
+  sc_game push copy
+  catch {
+    # (back move by move, out of a variation at its start: there "back"
+    # neither moves nor fails, the loop never ended and Siby froze 20 s
+    # twice, Yosha 2026-12-01; stops when nothing goes back any more, e.g.
+    # the start of a game from a set-up position; never more than 1,000 steps)
+    set n 0
+    while {[sc_pos location] > $ply && $n < 1000} {
+      incr n
+      set avant [list [sc_pos location] [sc_var level]]
+      if {[catch {sc_move back}]} { break }
+      if {[list [sc_pos location] [sc_var level]] eq $avant} {
+        if {[sc_var level] > 0} { sc_var exit } else { break }
+      }
+    }
+    if {[sc_pos location] == $ply && [cle [sc_pos board]] eq $plateau} { set ok 1 }
+  }
+  sc_game pop
+  return $ok
+}
+
+### The complete search of a position shown from a fast one, a moment later
+### if the board is still there (each move goes on fast meanwhile)
+proc ::moderne::biblio::completer {} {
+  variable aCompleter
+  variable enCours
+  if {![llength $aCompleter]} { return }
+  lassign $aCompleter b opts k
+  if {$enCours} { after 300 ::moderne::biblio::completer ; return }
+  set aCompleter {}
+  if {![sc_base inUse $b] || [cleRecherche $b $opts] ne $k} { return }
+  variable cache
+  if {[dict exists $cache $k]} { return }
+  variable sansRapide 1
+  # (the fast answer is shown: the transpositions come without the line)
+  variable discret 1
+  set r [chercherIci $b $opts 0]
+  set discret 0
+  set sansRapide 0
+  if {[lindex $r 0] == -1} { return }
+  # (shown again from the cache: the moves with the transpositions)
+  catch suivre
+}
+
 proc ::moderne::biblio::chercherIci {baseRef opts {avecCache 1}} {
   variable enCours
   variable cache
@@ -252,9 +414,49 @@ proc ::moderne::biblio::chercherIci {baseRef opts {avecCache 1}} {
     $c create rectangle 0 0 0 0 -tags bar -fill [::moderne::c accent] -outline {}
     sc_progressBar $c bar [expr {max(50, [winfo width $c])}] 2
   }
-  set code [catch {sc_tree search -base $baseRef -list 1 -adjust 0 -nsb 1 {*}$opts} res]
+  # (fast along the line of the last complete search, no filter)
+  variable rapide
+  variable sansRapide
+  set filtre [expr {[llength $opts] > 2 || ([lsearch -exact $opts -minelo] >= 0 && [lindex $opts [expr {[lsearch -exact $opts -minelo] + 1}]] > 0)}]
+  set vite [expr {$rapide && !$filtre && !([info exists sansRapide] && $sansRapide) && [surLaLigne $baseRef]}]
+  set t0 [clock milliseconds]
+  set code [catch {sc_tree search -base $baseRef -list 1 -adjust 0 -nsb 1 -fastmode $vite {*}$opts} res]
+  set duree [expr {[clock milliseconds] - $t0}]
   catch {$c coords bar 0 0 0 0}
   set enCours 0
+  variable socle
+  if {!$code && $res ni {interrupted canceled}} {
+    # (SCID's basis for the next fast searches: this position when SCID saved
+    # it (a complete answer: a search or its cache); an answer of the
+    # instant library or a filtered one leaves none)
+    set sauve 0 ; set numero -1
+    catch {lassign [sc_nsb socle $baseRef] sauve numero}
+    set servi 0
+    catch {set servi [sc_nsb servi $baseRef]}
+    if {$sauve} {
+      set socle($baseRef) [list [sc_base filename $baseRef] [sc_base numGames $baseRef] [sc_pos location] [cle [sc_pos board]] $numero]
+    } elseif {$servi || $filtre} {
+      catch {unset socle($baseRef)}
+    }
+    # (a fast answer: the transpositions a moment later, if the board stays)
+    if {$vite && !$sauve} {
+      variable aCompleter
+      set aCompleter [list $baseRef $opts $k]
+      after cancel ::moderne::biblio::completer
+      after 600 ::moderne::biblio::completer
+    } else {
+      set vite 0
+    }
+  } else {
+    # (interrupted: SCID's filter is half made, no basis to trust)
+    catch {unset socle($baseRef)}
+  }
+  # (a search of more than half a second, in siby.log: where the library is
+  # not instant, how long, how deep, with which filters; Yosha 2026-12-01
+  # "pas instantanée partout")
+  if {$duree >= 500} {
+    catch {::moderne::journal "Library: [format %.1f [expr {$duree / 1000.0}]] s, ply [sc_pos location], [sc_base numGames $baseRef] games in [file tail [sc_base filename $baseRef]], filters {$opts}, [expr {$code ? "stopped" : "[llength $res] rows"}]"}
+  }
   if {$code || $res in {interrupted canceled}} { return {-1 {}} }
   set cleArbre($baseRef) $k
   set lignes {}
@@ -269,7 +471,10 @@ proc ::moderne::biblio::chercherIci {baseRef opts {avecCache 1}} {
     set coupEn [untrans $coup]
     lappend lignes [list $coupEn [::trans $coupEn] $n $pct $score $nulles $elo $perf $derniere]
   }
-  memoriser $k [list $total $lignes]
+  # (a fast answer is not kept: the complete one replaces it)
+  if {!$vite} { memoriser $k [list $total $lignes] }
+  variable dernier
+  set dernier($baseRef) [list $k $total $lignes]
   return [list $total $lignes]
 }
 
@@ -979,9 +1184,21 @@ proc ::moderne::biblio::maj {} {
   variable base2
   set bases [list $base]
   if {$base2 && $base2 != $base && [sc_base inUse $base2]} { lappend bases $base2 }
-  # During the search: "searching…" and no more old games
-  $w.pw.b.titre configure -text "[T "Recherche dans la base…" "Searching the database…"]"
-  $w.pw.b.t delete [$w.pw.b.t children {}]
+  # (the only game of the position before, followed: shown at once)
+  set prevu {}
+  if {[llength $bases] == 1} { catch {set prevu [previsionIci $base $eloMin $depuis $cadence]} }
+  if {$prevu ne {}} {
+    lassign $prevu ref g vals
+    remplir $w.pw.h.t $ref {}
+    remplirVue $w.pw.h.cv $ref
+    remplirSeule $w.pw.b.t $g $vals
+    $w.pw.b.titre configure -text "1 [T "partie dans cette position" "game in this position"] ([file tail [sc_base filename $base]][texteFiltres $eloMin $depuis $cadence]) • [T "les meilleures" "best ones"] ([::moderne::nomBase [sc_base filename $base]]) :"
+    update idletasks
+  } else {
+    # During the search: "searching…" and no more old games
+    $w.pw.b.titre configure -text "[T "Recherche dans la base…" "Searching the database…"]"
+    $w.pw.b.t delete [$w.pw.b.t children {}]
+  }
   if {[llength $bases] > 1} {
     # Best games: those of the first database (its tree state is
     # that of its own search)
@@ -991,11 +1208,22 @@ proc ::moderne::biblio::maj {} {
     remplirVue $w.pw.h.cv $ref
     remplirMeilleures $w.pw.b.t $base [lindex $ref 2 0]
   } else {
-    set ref [statsIci $base $eloMin $depuis $cadence]
-    if {[lindex $ref 0] == -1} { attente $base ; return }
-    set total [remplir $w.pw.h.t $ref {}]
-    remplirVue $w.pw.h.cv $ref
-    remplirMeilleures $w.pw.b.t $base $total
+    if {$prevu ne {}} {
+      set ref [statsDiscretes $base $eloMin $depuis $cadence]
+      if {[lindex $ref 0] == -1} { return }
+    } else {
+      set ref [statsIci $base $eloMin $depuis $cadence]
+      if {[lindex $ref 0] == -1} { attente $base ; return }
+    }
+    # (the search found what was foreseen: nothing redrawn)
+    if {$prevu ne {} && $ref eq [lindex $prevu 0]} {
+      set total 1
+      remplirMeilleures $w.pw.b.t $base $total
+    } else {
+      set total [remplir $w.pw.h.t $ref {}]
+      remplirVue $w.pw.h.cv $ref
+      remplirMeilleures $w.pw.b.t $base $total
+    }
   }
   set filtre [texteFiltres $eloMin $depuis $cadence]
   set noms [join [lmap b $bases {file tail [sc_base filename $b]}] " + "]
@@ -1054,20 +1282,40 @@ proc ::moderne::biblio::remplirMeilleures {t b total} {
     if {$k ne {} && (![info exists cleArbre($b)] || $cleArbre($b) ne $k)} {
       if {[lindex [chercherIci $b $optsCourantes($b) 0] 0] == -1} { return 0 }
     }
-    if {[catch {sc_tree best $b $maxParties All Best "w*\tW*\tb*\tB*\tr*\td*\te*"} best]} { return 0 }
+    if {[catch {sc_tree best $b $maxParties All Best "w*\tW\tb*\tB\tr*\td*\te*"} best]} { return 0 }
     if {$k ne {}} { memoriser meilleures|$k $best }
   }
   set n 0
+  set valsSeule {}
   foreach l [split [string trimright $best \n] \n] {
     # "number<space>tab-separated fields"
     if {![regexp {^([0-9]+) (.*)$} $l -> g reste]} { continue }
     lassign [split $reste \t] blanc eloB noir eloN res date tournoi
-    if {![catch {$t insert {} end -id g$g -values [list [string trim $blanc] [string trim $eloB] \
-        [string trim $noir] [string trim $eloN] [string map {=-= ½-½} [string trim $res]] [string trim $date] [string trim $tournoi]]}]} {
+    # (no rating in the game: Siby's estimate for that year, "e 2500";
+    # no longer SCID's "(2590)", the name's highest rating anywhere in the
+    # database, any year: Steinitz 2590 in 1895, Yosha 2026-12-01)
+    foreach v {eloB eloN} coul {white black} {
+      set e [string trim [set $v] " ()"]
+      if {![string is integer -strict $e] || $e <= 0 || [string match (* [string trim [set $v]]]} {
+        set e {}
+        catch {set e [::moderne::gaby::eloEstime $b $g $coul]}
+      }
+      set $v $e
+    }
+    set vals [list [string trim $blanc] [string trim $eloB] \
+        [string trim $noir] [string trim $eloN] [string map {=-= ½-½} [string trim $res]] [string trim $date] [string trim $tournoi]]
+    if {![catch {$t insert {} end -id g$g -values $vals}]} {
       incr n
+      set valsSeule [list $g $vals]
     }
   }
   ::moderne::zebrer $t
+  # (a single game here: kept, to follow it at the next moves)
+  variable seule
+  catch {unset seule($b)}
+  if {$total == 1 && $n == 1 && $k ne {} && [info exists optsCourantes($b)]} {
+    catch {set seule($b) [list [sc_base filename $b] [sc_base numGames $b] [cle [sc_pos board]] $optsCourantes($b) {*}$valsSeule]}
+  }
   return $n
 }
 
