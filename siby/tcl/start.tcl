@@ -17,7 +17,7 @@ set scidVersionDate {May 20, 2026}
 # Siby's own version, the one shown to users (beta until the 1.0
 # release); scidVersion above is the internal version of the database
 # engine (checked against sc_info version), never shown
-set sibyVersion "1.0 beta 9.3"
+set sibyVersion "1.0 beta 9.4"
 # (when Siby started: the start's times in siby.log)
 set ::sibyT0 [clock milliseconds]
 ### The start's steps and its slow calls, written to siby.log when the
@@ -84,6 +84,7 @@ proc ::sibyChronoFin {} {
       catch {trace remove execution $c leave [list ::sibyChronoSortie $c]}
     }
   }
+  catch {set a [sc_name read -attente] ; if {$a >= 100} { lappend ::sibyChrono "spelling waited [format %.1f [expr {$a / 1000.0}]]s" }}
   catch {::moderne::journal "Siby: start steps (s after the start): [join $::sibyChrono {, }]"}
   unset ::sibyChronoFini
   catch {::sibyChronoEcrire "window shown, start over"}

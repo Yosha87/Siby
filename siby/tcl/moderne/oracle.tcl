@@ -728,7 +728,10 @@ proc ::moderne::oracle::lancer {} {
     if {[sc_pos isAt end]} { lappend positions [list $fen {} {} $side] ; break }
     set san [sc_game info nextMove]
     sc_move forward
-    lappend positions [list $fen [sc_game info previousMoveUCI] $san $side]
+    # (lower case, as the engines write it: Scid writes a promotion f7f8Q, the
+    # move played was never found among the engine's, the review waited for
+    # ever before 75. f8=Q+, a user's game, 2026-12-16)
+    lappend positions [list $fen [string tolower [sc_game info previousMoveUCI]] $san $side]
   }
   sc_game pop
   if {[llength $positions] < 2} { echec [T "La partie n'a pas de coups." "The game has no moves."] ; return }

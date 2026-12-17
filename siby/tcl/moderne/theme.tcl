@@ -988,7 +988,8 @@ proc ::moderne::montrerQuandPret {limite} {
   foreach id [after info] {
     if {[catch {lindex [after info $id] 0} script]} { continue }
     if {[string match "*fenetreDifferee*" $script] || [string match "*lancerDifferees*" $script] ||
-        [string match "*restoreGeometry*" $script] || [string match "*resizeMainBoard*" $script]} { incr reste }
+        [string match "*restoreGeometry*" $script] || [string match "*resizeMainBoard*" $script] ||
+        [string match "*mesbases::remplirSiChange*" $script]} { incr reste }
   }
   # (the Lab built at startup: its game list must be there)
   if {[llength [::moderne::lab::blocs]] && ![winfo exists .glistWin]} { incr reste }
@@ -1037,6 +1038,9 @@ proc ::moderne::rentrerFenetre {} {
 proc ::moderne::revelerFenetre {} {
   if {![info exists ::moderne_demarrage] || !$::moderne_demarrage} { return }
   set ::moderne_demarrage 0
+  # (the navigation bar on the left first: put there later, it narrowed My
+  # databases, whose cards were then all made again)
+  catch {::moderne::navigation::installerPret 0}
   # (the reference database read in the background: started at the end of
   # end.tcl; again here when it was not known yet)
   after 1500 {catch ::moderne::mesbases::prelireReference}

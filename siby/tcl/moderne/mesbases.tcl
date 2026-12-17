@@ -176,6 +176,8 @@ proc ::moderne::mesbases::referencePrete {} {
   set b 0
   catch {set b [baseReference]}
   if {!$b} { return }
+  # (its card in My databases: open, its games)
+  after idle {catch ::moderne::mesbases::remplirSiChange}
   # (the preparation, opened meanwhile, takes it as its reference and, if
   # no database was chosen there by hand, as its database)
   catch {
@@ -416,7 +418,9 @@ proc ::moderne::mesbases::superposer {} {
     # Lab does not show that tab's page, Analysis, under the cover)
     set avant [expr {[info exists ::docking::enConstruction] ? $::docking::enConstruction : 0}]
     set ::docking::enConstruction 1
+    variable sansRemplir 1
     catch ouvrir
+    set sansRemplir 0
     set ::docking::enConstruction $avant
     update idletasks
   }
@@ -438,7 +442,19 @@ proc ::moderne::mesbases::superposer {} {
   place $f -in .pw -x 0 -y 0 -relwidth 1 -relheight 1
   raise $f
   catch synchroniser
-  catch remplir
+  # (its width not known yet, the window not shown at startup: filled once
+  # it is, the window waiting for it, see ::moderne::montrerQuandPret;
+  # filled at a width of 1 then again, Yosha 2026-12-16; on Windows the
+  # window is maximized after this, it was filled at 995 then at 1886)
+  # (once the window is shown, filled at once: from the Lab its width was
+  # not known yet either, the page stayed empty until the delayed fill,
+  # test transitions 2026-12-17)
+  if {[info exists ::moderne::fenetreMontree]} {
+    if {[winfo width $w.c] < 100} { update idletasks }
+    catch remplir
+  } else {
+    redimensionne
+  }
   catch {focus $w.c}
   return 1
 }
@@ -565,6 +581,10 @@ proc ::moderne::mesbases::ouvrir {} {
   bind $c <Button-5> [list $c yview scroll 1 units]
   catch {::moderne::repeindre $w}
   if {[llength [info commands ::createToplevelFinalize]]} { catch {::createToplevelFinalize $w} }
+  # (made by superposer: filled there once laid over, at its real width;
+  # filled here too, it was built twice at startup, 1.2 s at Yosha's)
+  variable sansRemplir
+  if {[info exists sansRemplir] && $sansRemplir} { return }
   remplir
 }
 
@@ -598,9 +618,50 @@ proc ::moderne::mesbases::remplirSiChange {} {
   variable w
   variable signatureRemplie
   if {![winfo exists $w.c]} { return }
-  if {[winfo exists $w.c.g] && [llength [winfo children $w.c.g]] > 0
-      && [info exists signatureRemplie] && [signature] eq $signatureRemplie} { return }
+  if {![winfo exists $w.c.g] || ![llength [winfo children $w.c.g]] || ![info exists signatureRemplie]} { remplir ; return }
+  set sig [signature]
+  if {$sig eq $signatureRemplie} { return }
+  # (only the open databases or the current one changed, e.g. the reference
+  # opened in the background: only their cards made again, the whole page
+  # was, 0.7 s at Yosha's start)
+  if {[lreplace $sig 6 7] eq [lreplace $signatureRemplie 6 7] && ![catch {rafraichirCartes} ok] && $ok} {
+    set signatureRemplie $sig
+    return
+  }
   remplir
+}
+
+### What a card shows of its database's state: open (slot, games), current
+proc ::moderne::mesbases::etatCarte {f} {
+  set s [slot $f]
+  return [list $s [expr {$s ? [sc_base numGames $s] : 0}] [expr {$s && $s == [sc_base current]}]]
+}
+
+### The cards whose state changed (or of the files given) made again in
+### their place; 0 if one could not be (the whole page then)
+proc ::moderne::mesbases::rafraichirCartes {{fichiers {}}} {
+  variable tuileFichier
+  variable tuileDim
+  variable tuileEtat
+  set gaby {}
+  catch {set gaby [chemin [::moderne::gaby::trouverFichier]]}
+  set ref $gaby
+  catch {set ref [fichierRef]}
+  foreach t [array names tuileFichier] {
+    set f $tuileFichier($t)
+    if {![info exists tuileDim($t)] || ![winfo exists $t]} { return 0 }
+    set e [etatCarte $f]
+    if {$f ni $fichiers && [info exists tuileEtat($t)] && $tuileEtat($t) eq $e} { continue }
+    set gi [grid info $t]
+    if {![llength $gi]} { return 0 }
+    lassign $tuileDim($t) genre lc hc
+    destroy $t
+    unset tuileFichier($t)
+    $genre $t $f $gaby $ref $lc $hc
+    grid $t {*}$gi
+    set tuileEtat($t) $e
+  }
+  return 1
 }
 
 proc ::moderne::mesbases::remplir {} {
@@ -625,6 +686,10 @@ proc ::moderne::mesbases::remplir {} {
   # (tile -> file: games dragged from the list are dropped on a tile)
   variable tuileFichier
   array unset tuileFichier
+  variable tuileDim
+  variable tuileEtat
+  array unset tuileDim
+  array unset tuileEtat
   set larg [winfo width $c]
   if {$larg < 100} { set larg 900 }
   set parLigne [expr {max(1, ($larg - 24) / 420)}]
@@ -730,6 +795,8 @@ proc ::moderne::mesbases::remplir {} {
       foreach f $fichiers {
         lappend affiches $f
         grid [ligne $z.t$i $f $gaby $ref $lL $hL] -row $lz -column $col -sticky nw
+        set tuileDim($z.t$i) [list ligne $lL $hL]
+        set tuileEtat($z.t$i) [etatCarte $f]
         if {[incr col] >= $nL} { set col 0 ; incr lz }
         incr i
       }
@@ -740,6 +807,8 @@ proc ::moderne::mesbases::remplir {} {
       lappend affiches $f
       set t [cellule $g.t$i $f $gaby $ref $lc $hc]
       grid $t -row $ligne -column $col -sticky nw
+      set tuileDim($t) [list cellule $lc $hc]
+      set tuileEtat($t) [etatCarte $f]
       if {[incr col] >= $parLigne} { set col 0 ; incr ligne }
       incr i
     }
@@ -1053,11 +1122,25 @@ proc ::moderne::mesbases::lireApercuSuivant {} {
   variable apercus
   if {![info exists aLire] || ![llength $aLire]} { return }
   set f [lindex $aLire 0]
+  # (the database read in the background, the reference: opened here, Siby
+  # waited for the end of that reading, frozen, and this opening took the
+  # database read, then read again, frozen again, to be the reference: its
+  # card shows its games once it is opened as the reference)
+  set p {}
+  catch {set p [sc_base prepa]}
+  if {[lindex $p 0] in {encours pret} && [lindex $p 1] eq [file rootname [fullname $f]]} {
+    set aLire [lrange $aLire 1 end]
+    if {[llength $aLire]} { after 50 ::moderne::mesbases::lireApercuSuivant }
+    return
+  }
   set aLire [lrange $aLire 1 end]
   set apercuEssaye($f) 1
   if {![slot $f]} {
     set courante [sc_base current]
-    if {![catch {sc_base open -readonly [file rootname $f]} b]} {
+    # (-fast: the names alone, no counts nor estimated ratings, which wait
+    # for the spelling file read in the background: 7 to 32 s on a slow
+    # disk, Windows 2026-12-16)
+    if {![catch {sc_base open -readonly -fast [file rootname $f]} b]} {
       set l {}
       catch {
         foreach r [split [string trimright [sc_game list 1 4 "w*\tb*\te*"] \n] \n] {
@@ -1069,11 +1152,10 @@ proc ::moderne::mesbases::lireApercuSuivant {} {
     }
     catch {sc_base switch $courante}
   }
-  if {[llength $aLire]} {
-    after 50 ::moderne::mesbases::lireApercuSuivant
-  } else {
-    catch remplir
-  }
+  # (its card only, at once: the whole page was made again once all were
+  # read)
+  if {[catch {rafraichirCartes [list $f]} ok] || !$ok} { catch remplir }
+  if {[llength $aLire]} { after 50 ::moderne::mesbases::lireApercuSuivant }
 }
 
 ### "Carlsen – Nakamura" and the event (a study's chapter: its name alone)

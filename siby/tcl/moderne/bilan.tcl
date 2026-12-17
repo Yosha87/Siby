@@ -627,7 +627,8 @@ proc ::moderne::bilan::instantane {} {
     if {[sc_pos isAt end]} { lappend positions [list $fen {} {} $side] ; break }
     set san [sc_game info nextMove]
     sc_move forward
-    lappend positions [list $fen [sc_game info previousMoveUCI] $san $side]
+    # (lower case, as the engines write it: a promotion is f7f8Q in Scid)
+    lappend positions [list $fen [string tolower [sc_game info previousMoveUCI]] $san $side]
     incr i
   }
   sc_game pop
@@ -1094,7 +1095,7 @@ proc ::moderne::bilan::allerSymbole {c s} {
   foreach x $l { if {$x > $ici} { set cible $x ; break } }
   # the move played, from the position before it
   set joue {}
-  catch {sc_move start ; sc_move forward $cible ; set joue [sc_game info previousMoveUCI] ; sc_move back}
+  catch {sc_move start ; sc_move forward $cible ; set joue [string tolower [sc_game info previousMoveUCI]] ; sc_move back}
   updateBoard -pgn
   # arrows, only after a click here (never while going through the
   # notation): the move played green for a ! or !!; for a mistake, the

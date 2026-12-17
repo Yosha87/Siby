@@ -112,6 +112,13 @@ proc ::moderne::gaby::trouverFichier {} {
       return $fichier
     }
   }
+  # (not found a moment ago: not looked for again for 2 s; without Gaby,
+  # My databases asked 280 times at startup, 3.6 s on Windows, 2026-12-16)
+  # (again at once when My databases changed)
+  variable pasTrouve
+  set cle [list $fichier $::moderne::mesBases [expr {[info exists ::recentFiles(data)] ? $::recentFiles(data) : {}}]]
+  if {[info exists pasTrouve] && [lindex $pasTrouve 1] eq $cle &&
+      [clock milliseconds] - [lindex $pasTrouve 0] < 2000} { return $fichier }
   # (a Gaby database Siby knows by name, not open now: added by hand to
   # My databases, or downloaded by the Gaby program)
   # (also when the known file is gone: Gaby moved to another folder)
@@ -126,7 +133,8 @@ proc ::moderne::gaby::trouverFichier {} {
   # (the known file gone: Gaby in Siby's folder, which may have moved with
   # it, e.g. the Documents folder moved to another disk, 2026-12-09)
   set ici [file join $::sibyDocsDir Gaby gaby.si4]
-  if {[file exists $ici]} { set fichier $ici }
+  if {[file exists $ici]} { set fichier $ici ; return $fichier }
+  set pasTrouve [list [clock milliseconds] $cle]
   return $fichier
 }
 
@@ -1938,6 +1946,12 @@ proc ::moderne::gaby::grandeRemplacer {} {
   set b [baseOuverte]
   set etaitCourante [expr {$b > 0 && $b == $courante}]
   if {$b > 0} { catch {sc_base close $b} }
+  # (the old database read in the background and not opened yet: its files
+  # let go, Windows refused to rename them, 2026-12-16)
+  catch {
+    set p [sc_base prepa]
+    if {[llength $p] == 2 && [file normalize [lindex $p 1]] eq [file normalize $racine]} { sc_base prepa oublier }
+  }
   set deplaces {}
   set places {}
   set code [catch {

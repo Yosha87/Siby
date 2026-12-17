@@ -80,6 +80,105 @@ static Game * scratchGame = NULL;      // "scratch" game for searches, etc.
 static PBook * ecoBook = NULL;         // eco classification pbook.
 static SpellChecker * spellChecker [NUM_NAME_TYPES] = {NULL};  // Name correction.
 
+// Siby: the spelling file read in the background at startup ("sc_name read
+// -fond"), one thread per name type, while the rest of Siby loads (0.9 s on
+// Linux in front of everything else before). Whatever uses spellChecker
+// first waits for it (sibyOrthoAttendre).
+struct SibyOrtho {
+    char nom [1024];
+    bool ordre;
+    SpellChecker * lu [NUM_NAME_TYPES];
+    std::atomic<int> restants;
+    std::atomic<bool> erreur;
+};
+struct SibyOrthoTache { SibyOrtho * o; nameT nt; };
+static SibyOrtho * sibyOrtho = NULL;
+// (the name types still being read, for the reference database's reading,
+// which waits for them: both at once on a cold disk, the spelling file
+// came 11 to 20 s late and the first database opened waited for it,
+// Windows 2026-12-16)
+static std::atomic<int> sibyOrthoEnCours (0);
+// (the time the main thread waited for the reading, in ms, for the log)
+static long long sibyOrthoAttenteMs = 0;
+
+static Tcl_ThreadCreateType
+sibyOrthoFil (ClientData cd)
+{
+    SibyOrthoTache * t = (SibyOrthoTache *) cd;
+    SibyOrtho * o = t->o;
+    SpellChecker * sc = new SpellChecker;
+    sc->SetNameType (t->nt);
+    if (sc->ReadSpellCheckFile (o->nom, o->ordre) != OK) {
+        delete sc;
+        sc = NULL;
+        o->erreur = true;
+    }
+    o->lu[t->nt] = sc;
+    delete t;
+    o->restants--;
+    sibyOrthoEnCours--;
+    TCL_THREAD_CREATE_RETURN;
+}
+
+// The background reading, if any, finished and put in place
+static void
+sibyOrthoAttendre ()
+{
+    SibyOrtho * o = sibyOrtho;
+    if (o == NULL) { return; }
+    if (o->restants.load() > 0) {
+        Tcl_Time t0, t1;
+        Tcl_GetTime (&t0);
+        while (o->restants.load() > 0) { Tcl_Sleep (2); }
+        Tcl_GetTime (&t1);
+        sibyOrthoAttenteMs += (t1.sec - t0.sec) * 1000LL + (t1.usec - t0.usec) / 1000;
+    }
+    sibyOrtho = NULL;
+    for (nameT nt = NAME_FIRST; nt <= NAME_LAST; nt++) {
+        if (o->erreur.load()) {
+            if (o->lu[nt] != NULL) { delete o->lu[nt]; }
+            continue;
+        }
+        if (spellChecker[nt] != NULL) { delete spellChecker[nt]; }
+        spellChecker[nt] = o->lu[nt];
+    }
+    delete o;
+}
+
+// Starts the background reading; false if no thread could be started
+static bool
+sibyOrthoLancer (const char * nom, bool ordre)
+{
+    sibyOrthoAttendre ();
+    SibyOrtho * o = new SibyOrtho;
+    strncpy (o->nom, nom, sizeof (o->nom) - 1);
+    o->nom[sizeof (o->nom) - 1] = 0;
+    o->ordre = ordre;
+    o->erreur = false;
+    for (nameT nt = NAME_FIRST; nt <= NAME_LAST; nt++) { o->lu[nt] = NULL; }
+    o->restants = NUM_NAME_TYPES;
+    sibyOrthoEnCours += NUM_NAME_TYPES;
+    sibyOrtho = o;
+    for (nameT nt = NAME_FIRST; nt <= NAME_LAST; nt++) {
+        SibyOrthoTache * t = new SibyOrthoTache;
+        t->o = o;
+        t->nt = nt;
+        Tcl_ThreadId id;
+        if (Tcl_CreateThread (&id, sibyOrthoFil, (ClientData) t, TCL_THREAD_STACK_DEFAULT,
+                              TCL_THREAD_NOFLAGS) != TCL_OK) {
+            // (read here instead)
+            delete t;
+            SpellChecker * sc = new SpellChecker;
+            sc->SetNameType (nt);
+            if (sc->ReadSpellCheckFile (nom, ordre) != OK) { delete sc; sc = NULL; o->erreur = true; }
+            o->lu[nt] = sc;
+            o->restants--;
+            sibyOrthoEnCours--;
+        }
+    }
+    return true;
+}
+
 static progressBarT progBar;
 static inline void sibyBattre ();   // Siby: watchdog heartbeat (below)
 // Siby: the watchdog's "stop the calculation" (set by its thread)
@@ -753,6 +852,7 @@ recalcFlagCounts (scidBaseT * basePtr)
 void
 recalcEstimatedRatings (NameBase * nb)
 {
+    sibyOrthoAttendre ();   // (Siby: the spelling file read in the background)
     // Update estimated ratings from spellcheck file if available:
     if (spellChecker[NAME_PLAYER] == NULL) { return; }
     for (idNumberT id=0; id < nb->GetNumNames(NAME_PLAYER); id++) {
@@ -1559,6 +1659,8 @@ sibyPrepaFil (ClientData cd)
     // (tests: a slow disk imitated, SIBY_PREPA_DELAI ms before reading)
     const char * delai = getenv ("SIBY_PREPA_DELAI");
     if (delai != NULL && atoi (delai) > 0) { Tcl_Sleep (atoi (delai)); }
+    // (after the spelling file, read in the background too: at most 30 s)
+    for (int i = 0; i < 3000 && sibyOrthoEnCours.load() > 0; i++) { Tcl_Sleep (10); }
     p->idx->SetFileName (p->nom);
     p->nb->SetFileName (p->nom);
     p->mode = FMODE_Both;
@@ -7565,6 +7667,7 @@ isCrosstableGame (IndexEntry * ie, idNumberT siteID, idNumberT eventID,
 int
 sc_game_crosstable (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
 {
+    sibyOrthoAttendre ();   // (Siby: the spelling file read in the background)
     static const char * options [] = {
         "plain", "html", "hypertext", "latex", "filter", "count", "data", NULL
     };
@@ -14399,6 +14502,7 @@ sc_name_edit (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
 int
 sc_name_retrievename (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
 {
+    sibyOrthoAttendre ();   // (Siby: the spelling file read in the background)
     const char * usageStr = "Usage: sc_name retrievename <player>";
     SpellChecker * spChecker = spellChecker[NAME_PLAYER];
 
@@ -14436,6 +14540,7 @@ int Utf_offset (const char *str)
 int
 sc_name_info (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
 {
+    sibyOrthoAttendre ();   // (Siby: the spelling file read in the background)
     static char * lastPlayerName = NULL;
     // this needs overhauling S.A
     const char * usageStr = "Usage: sc_name info [-ratings[:YEAR] -elo:ELO|-htext] <player> ";
@@ -15521,6 +15626,7 @@ struct SortNamebaseNodes
 int
 sc_name_plist (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
 {
+    sibyOrthoAttendre ();   // (Siby: the spelling file read in the background)
     const char * usage = "Usage: sc_name plist [-<option> <value> ...]";
 
     const char * namePrefix = "";
@@ -15711,6 +15817,7 @@ sc_name_plist (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
 int
 sc_name_ratings (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
 {
+    sibyOrthoAttendre ();   // (Siby: the spelling file read in the background)
     const char * options[] = {
         "-nomonth", "-update", "-debug", "-test", "-change", "-filter" };
     enum {
@@ -15851,6 +15958,17 @@ sc_name_ratings (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
 int
 sc_name_read (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
 {
+    // Siby: "sc_name read -fond <file>": read in the background, returns
+    // at once (the others wait for it when they need it)
+    if (argc == 4 && strEqual (argv[2], "-fond")) {
+        sibyOrthoLancer (argv[3], false);
+        return TCL_OK;
+    }
+    // (sc_name read -attente: ms waited for that reading, for the log)
+    if (argc == 3 && strEqual (argv[2], "-attente")) {
+        return setUintResult (ti, (uint) sibyOrthoAttenteMs);
+    }
+    sibyOrthoAttendre ();
     if (argc == 2) {
         for (nameT nt = NAME_FIRST; nt <= NAME_LAST; nt++) {
             uint numNames = 0;
@@ -15927,6 +16045,7 @@ strPromoteSurname (char * target, const char * source)
 int
 sc_name_spellcheck (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
 {
+    sibyOrthoAttendre ();   // (Siby: the spelling file read in the background)
     nameT nt = NAME_INVALID;
     bool doSurnames = false;
     bool ambiguous = true;
@@ -21310,6 +21429,7 @@ parseTitles (const char * str)
 int
 sc_search_header (ClientData cd, Tcl_Interp * ti, int argc, const char ** argv)
 {
+    sibyOrthoAttendre ();   // (Siby: the spelling file read in the background)
     bool showProgress = startProgressBar();
     if (! db->inUse) {
         return errorResult (ti, errMsgNotOpen(ti));

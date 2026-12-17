@@ -2029,7 +2029,11 @@ if {$loadAtStart(eco)} {
 
 set spellCheckFileExists 0
 if {$loadAtStart(spell)} {
-  if {[catch {sc_name read $spellCheckFile} result]} {
+  # Siby: read in the background (0.9 s at the start before), what uses it
+  # waits for it
+  if {[file readable $spellCheckFile] && ![catch {sc_name read -fond $spellCheckFile}]} {
+    set spellCheckFileExists 1
+  } elseif {[catch {sc_name read $spellCheckFile} result]} {
     ::splash::add "Unable to load the default spellcheck file: $spellCheckFile" error
   } else {
     ::splash::add "Spellcheck file \"$spellCheckFile\" loaded:"
