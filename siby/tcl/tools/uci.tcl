@@ -472,6 +472,8 @@ namespace eval uci {
       return
     }
 
+    # (Siby: a game's Toby, engine mode: whether it knows Bullet)
+    if {!$gui && [string match "option name Time Control *" $line]} { catch {::moderne::toby::noterOption $n {Time Control} $line} }
     # get options and save only part of data
     if { [string match "option name*" $line] && $gui } {
       set min "" ; set max ""

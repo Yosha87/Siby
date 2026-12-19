@@ -251,8 +251,8 @@ proc ::moderne::ajout::enregistrer {nom cmd options} {
 proc ::moderne::ajout::cartes {} {
   return [list \
     toby "Toby" \
-      "Prédit et joue comme une personne réelle du niveau choisi (Maia et Leela ou Stockfish)." \
-      "Predicts and plays like a real person of the chosen level (Maia, and Leela or Stockfish)." \
+      "Prédit et joue comme une personne réelle du niveau choisi." \
+      "Predicts and plays like a real person of the chosen level." \
     stockfish "Stockfish" \
       "La référence des moteurs libres : parmi les plus forts au monde, utilisé par les grands maîtres et les grandes plateformes." \
       "The reference among free engines: one of the strongest in the world, trusted by grandmasters and leading platforms." \
@@ -641,7 +641,7 @@ proc ::moderne::ajout::suite {cle} {
 proc ::moderne::ajout::echec {cle err} {
   variable enCours
   unset -nocomplain enCours($cle)
-  etat $cle "[T "Échec" "Failed"] : $err"
+  etat $cle "[T "Échec : " "Failed: "]$err"
   majCartes
 }
 
@@ -660,9 +660,9 @@ proc ::moderne::ajout::recuperer {cle url fichier quoi {sha256 {}} {octets 0}} {
 
 ### After a failed part: the whole file in one connection
 proc ::moderne::ajout::recupReprise {cle url fichier quoi sha256 octets} {
-  etat $cle "$quoi : [T "téléchargement" "downloading"] 0 %" 0
+  etat $cle "$quoi[T " : " ": "][T "téléchargement" "downloading"] 0\u00a0%" 0
   if {[catch {recupUne $cle $url $fichier $quoi $sha256 $octets} err]} {
-    echec $cle "$quoi : $err"
+    echec $cle "$quoi[T " : " ": "]$err"
   }
 }
 
@@ -716,7 +716,7 @@ proc ::moderne::ajout::morceauxSuivi {cle} {
   set t 0
   foreach q $parts { catch {incr t [file size [lindex $q 1]]} }
   set pct [expr {min(99, int(100.0 * $t / $octets))}]
-  etat $cle "$quoi : [T "téléchargement" "downloading"] $pct % ([format %.0f [expr {$t / 1048576.0}]] / [format %.0f [expr {$octets / 1048576.0}]] Mo)" $pct
+  etat $cle "$quoi[T " : " ": "][T "téléchargement" "downloading"] $pct\u00a0% ([format %.0f [expr {$t / 1048576.0}]] / [format %.0f [expr {$octets / 1048576.0}]]\u00a0[T Mo MB])" $pct
   after 500 [list ::moderne::ajout::morceauxSuivi $cle]
 }
 
@@ -747,7 +747,7 @@ proc ::moderne::ajout::morceauLu {cle i} {
       # (the server sent the whole file instead of the part, now and then
       # behind Cloudflare: that file is the download, sha256 checked)
       file rename -force $f $fichier.part
-      etat $cle "$quoi : [T "vérification…" "checking…"]" 99
+      etat $cle "$quoi[T " : " ": "][T "vérification…" "checking…"]" 99
       after idle [list ::moderne::ajout::assembler $cle {} {} $fichier $quoi $sha256 $octets]
       return
     }
@@ -764,7 +764,7 @@ proc ::moderne::ajout::morceauLu {cle i} {
   # the file on the disk at most), in the background (3 GB copied at once
   # would hold the window for seconds)
   unset morceaux($cle)
-  etat $cle "$quoi : [T "assemblage…" "putting together…"]" 99
+  etat $cle "$quoi[T " : " ": "][T "assemblage…" "putting together…"]" 99
   if {[catch {
     file rename -force [lindex $parts 0 1] $fichier.part
     set out [open $fichier.part a]
@@ -772,7 +772,7 @@ proc ::moderne::ajout::morceauLu {cle i} {
   } err]} {
     foreach q $parts { file delete -force [lindex $q 1] }
     file delete -force $fichier.part
-    echec $cle "$quoi : [T "téléchargement impossible" "download failed"] $err"
+    echec $cle "$quoi[T " : " ": "][T "téléchargement impossible" "download failed"] $err"
     return
   }
   set reste {}
@@ -787,7 +787,7 @@ proc ::moderne::ajout::assembler {cle out reste fichier quoi sha256 octets {copi
     catch {close $out}
     foreach f $reste { file delete -force $f }
     file delete -force $fichier.part
-    echec $cle "$quoi : [T "téléchargement impossible" "download failed"] $err"
+    echec $cle "$quoi[T " : " ": "][T "téléchargement impossible" "download failed"] $err"
     return
   }
   if {[llength $reste]} {
@@ -807,15 +807,46 @@ proc ::moderne::ajout::assembler {cle out reste fichier quoi sha256 octets {copi
   set recu [file size $fichier.part]
   if {$recu != $octets} {
     file delete -force $fichier.part
-    echec $cle "$quoi : [T "téléchargement impossible" "download failed"] ($recu / $octets)"
+    echec $cle "$quoi[T " : " ": "][T "téléchargement impossible" "download failed"] ($recu / $octets)"
     return
   }
-  if {$sha256 ne {}} {
-    if {[catch {sc_gaby sha256 $fichier.part} h] || ![string equal -nocase $h $sha256]} {
-      file delete -force $fichier.part
-      echec $cle "$quoi : [T "fichier abîmé pendant le téléchargement (sha256)" "file damaged during the download (sha256)"]"
-      return
-    }
+  verifierPuisSuite $cle $fichier $quoi $sha256
+}
+
+### The download's sha256 checked, then the next step: in a separate process
+### (sbbiblio --sha256) when there is one, as Gaby's archive (Toby full,
+### 3.7 GB, held the window 26 s, Yosha 2026-12-18)
+proc ::moderne::ajout::verifierPuisSuite {cle fichier quoi sha256} {
+  if {$sha256 eq {}} { verifie $cle $fichier $quoi $sha256 $sha256 ; return }
+  etat $cle "$quoi[T " : " ": "][T "vérification…" "checking…"]" 99
+  set exe {}
+  catch {set exe [::moderne::nsb::outil]}
+  if {$exe eq {} || [catch {open [list | $exe --sha256 $fichier.part] r} f]} {
+    set h {}
+    catch {set h [sc_gaby sha256 $fichier.part]}
+    verifie $cle $fichier $quoi $sha256 $h
+    return
+  }
+  fconfigure $f -blocking 0
+  fileevent $f readable [list ::moderne::ajout::shaLu $f {} $cle $fichier $quoi $sha256]
+}
+
+proc ::moderne::ajout::shaLu {f lu cle fichier quoi sha256} {
+  append lu [read $f]
+  if {![eof $f]} { fileevent $f readable [list ::moderne::ajout::shaLu $f $lu $cle $fichier $quoi $sha256] ; return }
+  catch {close $f}
+  set h {}
+  regexp {SHA256 ([0-9a-fA-F]{64})} $lu -> h
+  # (the separate program failed: here, as before)
+  if {$h eq {}} { catch {set h [sc_gaby sha256 $fichier.part]} }
+  verifie $cle $fichier $quoi $sha256 $h
+}
+
+proc ::moderne::ajout::verifie {cle fichier quoi sha256 h} {
+  if {![string equal -nocase $h $sha256]} {
+    file delete -force $fichier.part
+    echec $cle "$quoi[T " : " ": "][T "fichier abîmé pendant le téléchargement (sha256)" "file damaged during the download (sha256)"]"
+    return
   }
   file rename -force $fichier.part $fichier
   suite $cle
@@ -830,9 +861,9 @@ proc ::moderne::ajout::recupSuivi {cle} {
   set mo [format %.0f [expr {$n / 1048576.0}]]
   if {$octets > 0} {
     set pct [expr {min(99, int(100.0 * $n / $octets))}]
-    etat $cle "$quoi : [T "téléchargement" "downloading"] $pct % ($mo / [format %.0f [expr {$octets / 1048576.0}]] Mo)" $pct
+    etat $cle "$quoi[T " : " ": "][T "téléchargement" "downloading"] $pct\u00a0% ($mo / [format %.0f [expr {$octets / 1048576.0}]]\u00a0[T Mo MB])" $pct
   } else {
-    etat $cle "$quoi : [T "téléchargement" "downloading"] $mo Mo" 0
+    etat $cle "$quoi[T " : " ": "][T "téléchargement" "downloading"] $mo\u00a0[T Mo MB]" 0
   }
   after 500 [list ::moderne::ajout::recupSuivi $cle]
 }
@@ -848,18 +879,10 @@ proc ::moderne::ajout::recupLu {cle} {
   unset dl($cle)
   if {$code || ![file exists $fichier.part] || [file size $fichier.part] == 0} {
     file delete -force $fichier.part
-    echec $cle "$quoi : [T "téléchargement impossible" "download failed"] [string trim $sortie]"
+    echec $cle "$quoi[T " : " ": "][T "téléchargement impossible" "download failed"] [string trim $sortie]"
     return
   }
-  if {$sha256 ne {}} {
-    if {[catch {sc_gaby sha256 $fichier.part} h] || ![string equal -nocase $h $sha256]} {
-      file delete -force $fichier.part
-      echec $cle "$quoi : [T "fichier abîmé pendant le téléchargement (sha256)" "file damaged during the download (sha256)"]"
-      return
-    }
-  }
-  file rename -force $fichier.part $fichier
-  suite $cle
+  verifierPuisSuite $cle $fichier $quoi $sha256
 }
 
 ### Unpacks an archive (.zip in Tcl, .tar.gz with tar) into dest
@@ -876,7 +899,7 @@ proc ::moderne::ajout::deballer {cle archive dest} {
     set zipTotal($cle) 0
     foreach e $entrees { incr zipTotal($cle) [lindex $e 3] }
     set zipFait($cle) 0
-    etat $cle [T "Décompression… 0 %" "Unpacking… 0 %"] 0
+    etat $cle [T "Décompression… 0\u00a0%" "Unpacking… 0\u00a0%"] 0
     after idle [list ::moderne::ajout::zipEntree $cle]
   } else {
     if {[catch {open [list | tar xzf $archive -C $dest 2>@1] r} p]} { error "tar: $p" }

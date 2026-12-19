@@ -216,6 +216,15 @@ proc ::moderne::toby::rendreCarte {} {
 proc ::moderne::toby::noterOption {n nom ligne} {
   if {$nom eq "Precision" && [regexp {\mvar Hybrid\M} $ligne]} { set ::moderne::toby::hybride 1 }
   if {$nom eq "Toby 2 Product"} { set ::moderne::toby::t2Accurate($n) [regexp {\mvar Accurate\M} $ligne] }
+  if {$nom eq "Time Control"} { set ::moderne::toby::bulletConnu($n) [regexp {\mvar Bullet\M} $ligne] }
+}
+
+### The time control sent to Toby n: Bullet for a bullet game when this Toby
+### knows it (Toby 2 was trained on Lichess bullet games; an older Toby
+### only has Blitz, which it gets then)
+proc ::moderne::toby::cadencePour {n cadence bullet} {
+  if {$bullet && [info exists ::moderne::toby::bulletConnu($n)] && $::moderne::toby::bulletConnu($n)} { return Bullet }
+  return $cadence
 }
 
 ### Does engine n offer the UCI option nom?
@@ -462,8 +471,8 @@ proc ::moderne::toby::cadenceFide {tc} {
   return Classical
 }
 
-### Bullet (under 3 minutes: base + 40 × increment < 180 s): Toby has no
-### such time control yet, the game is judged as blitz
+### Bullet (under 3 minutes: base + 40 × increment < 180 s): sent as Bullet
+### to a Toby that knows it (cadencePour), else as Blitz
 proc ::moderne::toby::estBullet {tc} {
   set tc [string trim $tc]
   set periode [lindex [split $tc :] 0]
@@ -659,7 +668,7 @@ proc ::moderne::toby::optionsVoulues {{n -1}} {
       [list {White Rating} [dict get $r blanc]] \
       [list {Black Rating} [dict get $r noir]] \
       [list {Rating Source} [dict get $r source]] \
-      [list {Time Control} [dict get $r cadence]] \
+      [list {Time Control} [cadencePour $n [dict get $r cadence] [expr {[dict exists $r bullet] && [dict get $r bullet]}]]] \
       [list {Move Model} Auto] \
       [list MultiPV 500] \
       [list UCI_ShowWDL true] \
@@ -2046,17 +2055,33 @@ proc ::moderne::toby::optionsPartie {n} {
   # Yosha 2026-11-04)
   set eloB [::moderne::toby::elo::depuisSource $eloB $jeu(source)]
   set eloN [::moderne::toby::elo::depuisSource $eloN $jeu(source)]
+  set bullet 0
   switch $::sergame::timeMode {
-    timebonus { set cad [cadencePendule $::sergame::wtime $::sergame::winc] }
+    timebonus {
+      set cad [cadencePendule $::sergame::wtime $::sergame::winc]
+      set base [expr {int(round($::sergame::wtime * 60))}]
+      set inc [expr {int($::sergame::winc)}]
+      set bullet [estBullet "$base+$inc"]
+    }
     movetime  { set cad [cadenceDe "[expr {int(40 * $::sergame::movetime)}]+0"] }
     default   { set cad Classical }
   }
   if {$cad eq {}} { set cad Classical }
+  set cad [cadencePour $n $cad $bullet]
   variable reglagesJeu [list $eloB $eloN $cad]
   foreach {nom val} [list Display Full {White Rating} $eloB {Black Rating} $eloN \
                          {Rating Source} FIDE {Time Control} $cad Mode Human \
                          {Stockfish Threads} [filsStockfish $n]] {
     ::sergame::sendToEngine $n "setoption name $nom value $val"
+  }
+  # (bullet: the game's time control given too, as in Toby 2's training
+  # games; the other time controls unchanged, base unknown)
+  if {$cad eq "Bullet"} {
+    ::sergame::sendToEngine $n "setoption name Base Time value $base"
+    ::sergame::sendToEngine $n "setoption name Increment value $inc"
+  } elseif {[info exists ::moderne::toby::bulletConnu($n)] && $::moderne::toby::bulletConnu($n)} {
+    ::sergame::sendToEngine $n "setoption name Base Time value 0"
+    ::sergame::sendToEngine $n "setoption name Increment value -1"
   }
   envoyerPrecision $n ::sergame::sendToEngine 0
   set jeu(enCours) 0

@@ -17,7 +17,7 @@ set scidVersionDate {May 20, 2026}
 # Siby's own version, the one shown to users (beta until the 1.0
 # release); scidVersion above is the internal version of the database
 # engine (checked against sc_info version), never shown
-set sibyVersion "1.0 beta 9.4"
+set sibyVersion "1.0 beta 9.5"
 # (when Siby started: the start's times in siby.log)
 set ::sibyT0 [clock milliseconds]
 ### The start's steps and its slow calls, written to siby.log when the
